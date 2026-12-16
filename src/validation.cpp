@@ -10,6 +10,7 @@
 #include <arith_uint256.h>
 #include <auxpow.h>
 #include <launchcurve.h>
+#include <launchyield.h>
 #include <launchyieldstate.h>
 #include <chain.h>
 #include <checkqueue.h>
@@ -1853,7 +1854,7 @@ PackageMempoolAcceptResult ProcessNewPackage(Chainstate& active_chainstate, CTxM
 // CBlock and CBlockIndex
 //
 
-bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params)
+bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params, int* qwork_budget, bool* over_budget)
 {
     /* Except for legacy blocks with full version 1, ensure that
        the chain ID is correct.  Legacy blocks are not allowed since
@@ -1882,18 +1883,30 @@ bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params
         return true;
     }
 
-    /* We have auxpow.  Check it.  */
+    /* We have auxpow.  Check it.  The structural check is cheap and runs before any expensive
+       Qwencoin work pass, so a malformed auxpow can never buy one.  */
     if (!block.IsAuxpow()) {
         LogError ("%s : auxpow on block with non-auxpow version", __func__);
         return false;
     }
 
-    if (!CheckProofOfWork(block.auxpow->getParentBlockHash(), block.nBits, params)) {
-        LogError ("%s : AUX proof of work failed", __func__);
-        return false;
-    }
     if (!block.auxpow->check(block.GetHash(), block.GetChainId(), params)) {
         LogError ("%s : AUX POW is not valid", __func__);
+        return false;
+    }
+
+    if (params.launch_enabled && params.launch_aux_qwencoin) {
+        if (!launchyield::QworkLoaded()) {
+            LogError ("%s : AUX proof of work cannot be checked: Qwencoin's work table is not loaded", __func__);
+            return false;
+        }
+        if (!launchyield::CheckQwenAuxParentWork(block.auxpow->getParentBlock(), block.nBits, params.powLimit,
+                                                 qwork_budget, over_budget)) {
+            LogError ("%s : AUX proof of work failed", __func__);
+            return false;
+        }
+    } else if (!CheckProofOfWork(block.auxpow->getParentBlockHash(), block.nBits, params)) {
+        LogError ("%s : AUX proof of work failed", __func__);
         return false;
     }
 
@@ -4239,10 +4252,13 @@ void ChainstateManager::GenerateCoinbaseCommitment(CBlock& block, const CBlockIn
     UpdateUncommittedBlockStructures(block, pindexPrev);
 }
 
-bool HasValidProofOfWork(std::span<const CBlockHeader> headers, const Consensus::Params& consensusParams)
+bool HasValidProofOfWork(std::span<const CBlockHeader> headers, const Consensus::Params& consensusParams,
+                         int* qwork_budget, bool* over_budget)
 {
-    return std::ranges::all_of(headers,
-                               [&](const auto& header) { return CheckProofOfWork(header, consensusParams); });
+    for (const CBlockHeader& header : headers) {
+        if (!CheckProofOfWork(header, consensusParams, qwork_budget, over_budget)) return false;
+    }
+    return true;
 }
 
 bool IsBlockMutated(const CBlock& block, bool check_witness_root)
@@ -4311,18 +4327,30 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
                              "late-legacy-block",
                              "legacy block after auxpow start");
 
-    // hashfun: merge-mining is only valid once the curve has graduated. Before
-    // graduation, issuance must be bought with standalone hash; letting parent
-    // pools in at zero marginal cost would hand them the whole presale.
-    if (consensusParams.launch_enabled && block.IsAuxpow() && !LaunchGraduatedAt(pindexPrev, consensusParams))
+    // hashfun: on Bitcoin-parent (and version 3) launches merge-mining is only valid once the
+    // curve has graduated: before graduation, issuance must be bought with standalone hash;
+    // letting parent pools in at zero marginal cost would hand them the whole presale. A
+    // Qwencoin-parent fork (rule set 4, aux_parent qwencoin) may be merge-mined from its first
+    // block, so one Qwencoin proof of work can secure every per-human fork without a standalone
+    // bootstrap. Its post-graduation merge-mining requirement is checked just below.
+    if (consensusParams.launch_enabled && block.IsAuxpow() && !LaunchGraduatedAt(pindexPrev, consensusParams) &&
+        !LaunchAuxpowBeforeGraduationAllowed(consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER,
                              "auxpow-before-graduation",
                              "merge-mined block before the launch curve graduated");
 
+    // hashfun: a Qwencoin-parent launch (rule set 4) is secured by Qwencoin work after
+    // graduation. A standalone SHA256d block at a target sized for Qwencoin's work value would be
+    // vastly cheaper than a Qwencoin pass, so after graduation every block must carry auxpow.
+    if (LaunchAuxpowRequired(block.IsAuxpow(), pindexPrev, consensusParams))
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER,
+                             "auxpow-required-after-graduation",
+                             "block of a Qwencoin-parent launch must be merge-mined after graduation");
+
     // hashfun: a block says which of the launch's two curves it is on with one bit of its
     // version. Only a block that mints from a curve can be on the QWEN one: after graduation
-    // (and so in every merge-mined block) the bit is clear, or two headers that differ in
-    // nothing but a meaningless bit would both be valid.
+    // the bit is clear, or two headers that differ in nothing but a meaningless bit would both
+    // be valid. (Before graduation a merge-mined Qwencoin-parent block is still on a curve.)
     if (consensusParams.launch_enabled && !LaunchCurveVersionOk(block.nVersion, pindexPrev, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER,
                              "bad-curve-version",

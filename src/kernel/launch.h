@@ -19,8 +19,14 @@
 //!     a parser that took anchors, payout scripts and time limits it should have refused;
 //! 2 = the sats leg drawn over live coins, and the stricter parser below: one curve, quoted in
 //!     BTC only;
-//! 3 = two curves per launch, one quoted in BTC and one in QWEN (contrib/hashfun/TWIN.md).
-inline constexpr uint32_t LAUNCH_DESCRIPTOR_VERSION = 3;
+//! 3 = two curves per launch, one quoted in BTC and one in QWEN (contrib/hashfun/TWIN.md);
+//! 4 = version 3 plus aux_parent (the merge-mining parent chain: "bitcoin" or "qwencoin").
+inline constexpr uint32_t LAUNCH_DESCRIPTOR_VERSION = 4;
+inline constexpr uint32_t LAUNCH_DESCRIPTOR_VERSION_MIN = 3;
+
+/** Which chain merge-mined blocks of this launch take their proof of work from. */
+enum class AuxParent : uint8_t { BITCOIN = 0, QWENCOIN = 1 };
+inline const char* LaunchAuxParentName(AuxParent p) { return p == AuxParent::QWENCOIN ? "qwencoin" : "bitcoin"; }
 
 //! The future-time limit (ftl: how far past a node's clock a block may be stamped) of a launch
 //! that is not a test launch must be at least LAUNCH_MIN_FTL seconds and less than
@@ -124,6 +130,9 @@ struct LaunchDescriptor {
     //! All zero = none. Appended to the canonical bytes only when set, so a launch without
     //! metadata hashes exactly as it did before this field existed.
     std::array<unsigned char, 32> meta{};
+    //! The merge-mining parent chain (descriptor version 4). Version 3 descriptors always use
+    //! Bitcoin and hash without this field, so their ids are unchanged.
+    AuxParent aux_parent{AuxParent::BITCOIN};
 
     // Not part of the launch id.
     uint16_t p2p_port{0};
@@ -147,6 +156,21 @@ LaunchDescriptor ReadLaunchDescriptorFile(const std::string& path);
 std::string LaunchDescriptorToJSON(const LaunchDescriptor& d);
 
 std::array<unsigned char, 4> LaunchMessageStart(const LaunchDescriptor& d);
+/**
+ * AuxPoW chain-ID encoding: chain id = nVersion / 2^16 in a signed 32-bit nVersion. The low 16
+ * bits hold the base version (bits 0..7), the auxpow flag (bit 8) and the curve bit (bit 9), so
+ * the largest positive encodable chain id is 0x7FFF (0x8000 sets the sign bit). Bitcoin-parent
+ * launches and version 3 launches keep [1, 0x1FFE] bit for bit, below every BIP9/version-rolled
+ * parent's chain id (0x2000..0x3FFF). Version 4 aux_parent qwencoin launches may use the wider
+ * safe space [1, 0x1FFF] and [0x4000, 0x7FFF]: still skipping 0x2000..0x3FFF, the chain-id range
+ * of a BIP9/version-rolled Qwencoin parent. Live merge-mined chain IDs 1, 98 and 4096 are skipped.
+ */
+inline constexpr int32_t LAUNCH_CHAIN_ID_MAX = 0x7FFF;
+inline constexpr int32_t LAUNCH_CHAIN_ID_BITCOIN_MAX = 0x1FFE;
+inline constexpr int32_t LAUNCH_CHAIN_ID_QWEN_LOW_MAX = 0x1FFF;
+inline constexpr int32_t LAUNCH_CHAIN_ID_QWEN_HIGH_MIN = 0x4000;
+inline constexpr int32_t LAUNCH_CHAIN_ID_PARENT_MIN = 0x2000;
+inline constexpr int32_t LAUNCH_CHAIN_ID_PARENT_MAX = 0x3FFF;
 int32_t LaunchChainId(const LaunchDescriptor& d);
 uint16_t LaunchP2PPort(const LaunchDescriptor& d);
 uint16_t LaunchRPCPort(const LaunchDescriptor& d);

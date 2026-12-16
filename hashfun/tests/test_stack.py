@@ -296,6 +296,46 @@ class PoolTests(unittest.TestCase):
         curve_consistent(self, cg)
 
 
+    def test_qwencoin_parent_allows_merge_mining_before_graduation_and_requires_it_after(self):
+        from hashfun.auxpow import AuxTree, serialize_auxpow
+        from hashfun.ser import Tx, TxIn, TxOut, header_bytes, merkle_root, push, push_int
+        d = test_launch(ticker="QWG", hrp="qwg", aux_parent="qwencoin", pow_limit_bits=0x207FFFFF,
+                        virtual_work=1, graduation_tokens=1, tail_reward=0, tail_halving_interval=0)
+        d.grind_genesis()
+        chain = SimChain("QWG", d)
+        self.assertFalse(chain.graduated())
+        info = chain.getlaunchinfo()
+        self.assertTrue(info["next"]["auxpow_allowed"])
+        # createauxblock is available before graduation on a Qwencoin-parent launch.
+        chain.createauxblock(addr(d.hrp))
+        # Build block 1 merge-mined (and on the QWEN curve) with a Qwencoin-parent header.
+        b = chain.build_block(p2wpkh_script(pubkey_from_priv(5)), aux=True, curve="qwen")
+        cid = d.chain_id
+        tree = AuxTree({cid: b.hash})
+        cb = Tx(version=1, vin=[TxIn(b"\0" * 32, 0xFFFFFFFF, push_int(100) + tree.commitment_push(), 0xFFFFFFFF)],
+                vout=[TxOut(0, b"\x6a")])
+        branch, idx = tree.branch(cid)
+        root = merkle_root([cb.txid()])
+        base = header_bytes(0x20000000, b"\x11" * 32, root, b.time, 0x207FFFFF, 0)
+        target = bits_to_target(0x207FFFFF)
+        nonce = 0
+        while int.from_bytes(sha256d(base[:76] + struct.pack("<I", nonce)), "little") > target:
+            nonce += 1
+        parent = base[:76] + struct.pack("<I", nonce)
+        b.auxpow = serialize_auxpow(cb, [], branch, idx, parent)
+        self.assertIsNone(chain.connect(b))
+        self.assertTrue(chain.graduated())
+        # After graduation a standalone block is refused; every block must be merge-mined.
+        b2 = chain.build_block(chain.wallet_spk())
+        self.assertEqual(chain.connect(b2), "auxpow-required-after-graduation")
+        # A Bitcoin-parent launch still refuses auxpow before graduation.
+        btc_parent = small_launch("BTP", graduation_blocks=10, aux_parent="bitcoin", pow_limit_bits=0x207FFFFF)
+        bchain = SimChain("BTP", btc_parent)
+        self.assertFalse(bchain.getlaunchinfo()["next"]["auxpow_allowed"])
+        bb = bchain.build_block(p2wpkh_script(pubkey_from_priv(6)), aux=True)
+        bb.auxpow = b"\x00"
+        self.assertEqual(bchain.connect(bb), "auxpow-before-graduation")
+
     def test_presale_hash_secures_graduated_launches(self):
         # A pool mining PRE's curve commits GRAD's aux block in its PRE coinbase: every share
         # that meets GRAD's target extends GRAD with a PRE header as the AuxPoW parent.

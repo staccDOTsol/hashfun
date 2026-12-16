@@ -71,7 +71,8 @@ The bit does not touch the base version (low 8 bits), the auxpow flag (bit 8) or
 16 and up).
 
 Rule `bad-curve-version` (header, contextual): the bit may be set only if the parent has not
-graduated. After graduation, in the genesis block and in every auxpow block it is clear.
+graduated. After graduation and in the genesis block it is clear. A merge-mined Qwencoin-parent
+block before graduation is still on a curve and may carry the bit.
 
 ## 3. Work, supply, graduation
 

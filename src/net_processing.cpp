@@ -23,6 +23,7 @@
 #include <headerssync.h>
 #include <index/blockfilterindex.h>
 #include <kernel/types.h>
+#include <launchyield.h>
 #include <logging.h>
 #include <merkleblock.h>
 #include <net.h>
@@ -737,7 +738,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, g_msgproc_mutex);
     /** Various helpers for headers processing, invoked by ProcessHeadersMessage() */
     /** Return true if headers are continuous and have valid proof-of-work (DoS points assigned on failure) */
-    bool CheckHeadersPoW(const std::vector<CBlockHeader>& headers, Peer& peer);
+    bool CheckHeadersPoW(const std::vector<CBlockHeader>& headers, Peer& peer, size_t* checked = nullptr);
     /** Calculate an anti-DoS work threshold for headers chains */
     arith_uint256 GetAntiDoSWorkThreshold();
     /** Deal with state tracking and headers sync for peers that send
@@ -2864,19 +2865,31 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, Peer& peer, const CBlo
     MakeAndPushMessage(pfrom, NetMsgType::BLOCKTXN, resp);
 }
 
-bool PeerManagerImpl::CheckHeadersPoW(const std::vector<CBlockHeader>& headers, Peer& peer)
+bool PeerManagerImpl::CheckHeadersPoW(const std::vector<CBlockHeader>& headers, Peer& peer, size_t* checked)
 {
-    // Do these headers have proof-of-work matching what's claimed?
-    if (!HasValidProofOfWork(headers, m_chainparams.GetConsensus())) {
-        Misbehaving(peer, "header with invalid proof of work");
-        return false;
+    // Do these headers have proof-of-work matching what's claimed? A Qwencoin AuxPoW parent
+    // costs a pass through the weights, so one message may buy only a bounded number of passes;
+    // anything past the budget is left for a later message.
+    const Consensus::Params& consensus = m_chainparams.GetConsensus();
+    int budget = launchyield::QWEN_AUXPOW_PASSES_PER_MESSAGE;
+    size_t n = 0;
+    for (; n < headers.size(); ++n) {
+        bool over_budget = false;
+        if (!CheckProofOfWork(headers[n], consensus, &budget, &over_budget)) {
+            if (over_budget) break;
+            if (checked) *checked = n;
+            Misbehaving(peer, "header with invalid proof of work");
+            return false;
+        }
     }
-
+    const std::vector<CBlockHeader> prefix(headers.begin(), headers.begin() + n);
     // Are these headers connected to each other?
-    if (!CheckHeadersAreContinuous(headers)) {
+    if (!CheckHeadersAreContinuous(prefix)) {
+        if (checked) *checked = n;
         Misbehaving(peer, "non-continuous headers sequence");
         return false;
     }
+    if (checked) *checked = n;
     return true;
 }
 
@@ -3260,12 +3273,19 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     // We'll rely on headers having valid proof-of-work further down, as an
     // anti-DoS criteria (note: this check is required before passing any
     // headers into HeadersSyncState).
-    if (!CheckHeadersPoW(headers, peer)) {
+    size_t checked = headers.size();
+    if (!CheckHeadersPoW(headers, peer, &checked)) {
         // Misbehaving() calls are handled within CheckHeadersPoW(), so we can
         // just return. (Note that even if a header is announced via compact
         // block, the header itself should be valid, so this type of error can
         // always be punished.)
         return;
+    }
+    const bool truncated = checked < headers.size();
+    if (truncated) {
+        headers.resize(checked);
+        if (headers.empty()) return;
+        nCount = headers.size();
     }
 
     size_t nSize = 0;
@@ -3390,7 +3410,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     }
 
     // Consider fetching more headers if we are not using our headers-sync mechanism.
-    if (!have_headers_sync && IsHeadersListMax(pfrom, headers)) {
+    if (!have_headers_sync && (truncated || IsHeadersListMax(pfrom, headers))) {
         // Headers message had its maximum size; the peer may have more headers.
         if (MaybeSendGetHeaders(pfrom, GetLocator(pindexLast), peer)) {
             LogDebug(BCLog::NET, "more getheaders (%d) to end to peer=%d", pindexLast->nHeight, pfrom.GetId());

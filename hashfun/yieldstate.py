@@ -52,7 +52,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import yieldmodel as Y
 from .crypto import sha256d
-from .ser import Reader, Tx, TxOut, work_from_bits
+from .ser import Reader, Tx, TxOut, header_bytes, work_from_bits
 
 DRAW_DELAY = Y.DRAW_DELAY
 PAYEE_NAMES = ("holder", "creator", "dev")
@@ -518,10 +518,47 @@ def _state_tx(tx: Tx) -> StateTx:
                    [(o.value, o.script_pubkey) for o in tx.vout])
 
 
-def block_from_raw(d, raw: bytes, height: int, before: Works) -> Tuple[Block, Works]:
+def _work_bytes(value) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 32:
+            raise ValueError("an aux parent work value is 32 bytes")
+        return bytes(value)
+    return int(value).to_bytes(32, "little")
+
+
+def _aux_parent_header(aux_parent: dict) -> bytes:
+    """The 80-byte parent header from getblock's auxpow.parentblock, verbose (a dict) or hex."""
+    parent = aux_parent["parentblock"]
+    if isinstance(parent, str):
+        raw = bytes.fromhex(parent)
+        if len(raw) < 80:
+            raise ValueError("auxpow parentblock is shorter than a header")
+        return raw[:80]
+    version = int(parent.get("version", 0)) & 0xFFFFFFFF
+    prev_hex = parent.get("previousblockhash")
+    prev = bytes.fromhex(prev_hex)[::-1] if prev_hex else bytes(32)
+    merkle = bytes.fromhex(parent["merkleroot"])[::-1]
+    time_ = int(parent["time"]) & 0xFFFFFFFF
+    bits = int(parent["bits"], 16) if isinstance(parent["bits"], str) else int(parent["bits"]) & 0xFFFFFFFF
+    nonce = int(parent["nonce"]) & 0xFFFFFFFF
+    return header_bytes(version, prev, merkle, time_, bits, nonce)
+
+
+def _parent_work_hash(d, parent_header: bytes, qwen_work) -> bytes:
+    if getattr(d, "aux_parent", "bitcoin") == "qwencoin":
+        value = qwen_work(parent_header) if qwen_work is not None else None
+        if value is None:
+            raise ValueError("aux_parent qwencoin needs the Qwencoin work table (or a work-value function)")
+        return _work_bytes(value)
+    return sha256d(parent_header)
+
+
+def block_from_raw(d, raw: bytes, height: int, before: Works, qwen_work=None) -> Tuple[Block, Works]:
     """A node's serialized block (`getblock HASH 0`) as the model's block, with nothing taken on
     trust: amounts are the integers in the block, and the hash that carried the work is computed
-    here. before: the two curves' work at the parent. Returns (block, the two curves' work after it)."""
+    here. before: the two curves' work at the parent. Returns (block, the two curves' work after it).
+    qwen_work: for aux_parent qwencoin, the parent header's Qwencoin work value (as hashfun.qwork
+    gives it) is the hash that carried the work; a SHA256d parent hash is used on Bitcoin."""
     r = Reader(raw)
     header = r.read(80)
     version = int.from_bytes(header[:4], "little", signed=True)
@@ -536,7 +573,8 @@ def block_from_raw(d, raw: bytes, height: int, before: Works) -> Tuple[Block, Wo
         for _ in range(r.varint()):
             r.read(32)
         r.i32()
-        work_hash = sha256d(r.read(80))  # the parent header: its hash is the one that met the target
+        parent_header = r.read(80)
+        work_hash = _parent_work_hash(d, parent_header, qwen_work)
     txs = [Tx._parse(r) for _ in range(r.varint())]
     if not r.done():
         raise ValueError("trailing bytes after the block")
@@ -545,18 +583,21 @@ def block_from_raw(d, raw: bytes, height: int, before: Works) -> Tuple[Block, Wo
             works_after(d, before, bits, version, height))
 
 
-def block_from_json(d, blk: dict, before: Works) -> Tuple[Block, Works]:
+def block_from_json(d, blk: dict, before: Works, qwen_work=None) -> Tuple[Block, Works]:
     """The same from `getblock HASH 2`. Amounts come as decimal coins: exact once rounded to units."""
     height, bits, version = blk["height"], int(blk["bits"], 16), blk["version"]
     hash_ = bytes.fromhex(blk["hash"])[::-1]
     work_hash = hash_
     aux = blk.get("auxpow")
     if aux:
-        parent = aux["parentblock"]
-        if isinstance(parent, dict):
-            work_hash = bytes.fromhex(parent["hash"])[::-1]
+        if getattr(d, "aux_parent", "bitcoin") == "qwencoin":
+            work_hash = _parent_work_hash(d, _aux_parent_header(aux), qwen_work)
         else:
-            work_hash = sha256d(bytes.fromhex(parent)[:80])
+            parent = aux["parentblock"]
+            if isinstance(parent, dict):
+                work_hash = bytes.fromhex(parent["hash"])[::-1]
+            else:
+                work_hash = sha256d(bytes.fromhex(parent)[:80])
     txs = []
     for t in blk["tx"]:
         coinbase = "coinbase" in t["vin"][0]
@@ -585,11 +626,12 @@ class Follower:
     def _read(self, height: int) -> Tuple[Block, Works]:
         hash_hex = self.rpc.getblockhash(height)
         before = self.work[height - 1] if height >= 1 else (0, 0)
-        block, after = block_from_raw(self.d, bytes.fromhex(self.rpc.getblock(hash_hex, 0)), height, before)
+        qwork = self.qwork if getattr(self.d, "aux_parent", "bitcoin") == "qwencoin" else None
+        block, after = block_from_raw(self.d, bytes.fromhex(self.rpc.getblock(hash_hex, 0)), height, before, qwen_work=qwork)
         if block.hash[::-1].hex() != hash_hex:
             raise AssertionError(f"block {height}: the node calls it {hash_hex}, its header hashes to {block.hash[::-1].hex()}")
         if self.check_json:
-            other, _ = block_from_json(self.d, self.rpc.getblock(hash_hex, 2), before)
+            other, _ = block_from_json(self.d, self.rpc.getblock(hash_hex, 2), before, qwen_work=qwork)
             if other != block:
                 raise AssertionError(f"block {height}: the serialized block and the node's JSON describe different blocks")
         return block, after

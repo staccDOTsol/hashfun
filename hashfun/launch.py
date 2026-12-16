@@ -76,6 +76,7 @@ def info(d: D.Launch) -> dict:
         "btc_anchor": _anchor_info(d, "btc"),
         "qwen_anchor": _anchor_info(d, "qwen"),
         "meta": _meta_info(d),
+        "aux_parent": d.aux_parent,
     }
 
 
@@ -185,7 +186,10 @@ def main(argv=None):
                         "--qwen-rpc or --qwen-anchor is a test launch whose QWEN leg follows the real Qwencoin, unless "
                         "this is given")
     p.add_argument("--qwen-hrp", help="bech32 prefix of the Qwencoin network (default: --btc-hrp; Qwencoin uses Bitcoin's)")
-    p.add_argument("--pow-limit", default="1e0fffff", help="difficulty floor (compact); LWMA ramps up from here")
+    p.add_argument("--pow-limit", help="difficulty floor (compact); LWMA ramps up from here (default: 1e0fffff, or "
+                                       "2000ffff for aux_parent qwencoin)")
+    p.add_argument("--aux-parent", choices=D.AUX_PARENTS, default="bitcoin",
+                   help="merge-mining parent chain: bitcoin (SHA256d) or qwencoin (Qwencoin work value)")
     p.add_argument("--tail-years", type=int, default=8)
     p.add_argument("--test", action="store_true",
                    help="test launch: mockable time, nonstandard txs allowed, the sats leg on a regtest Bitcoin, and the "
@@ -226,7 +230,10 @@ def main(argv=None):
         try:
             d = D.make(a.name, a.ticker, creator, int(a.graduation_hashes), supply_coins=a.supply, _validate=not need_late,
                        creator_fee_bps=a.fee_bps, target_spacing=a.spacing, lwma_window=a.window, test=a.test,
-                       tail_years=a.tail_years, pow_limit_bits=int(a.pow_limit, 16), hrp=hrp,
+                       tail_years=a.tail_years,
+                       pow_limit_bits=int(a.pow_limit, 16) if a.pow_limit else
+                       (D.QWEN_POW_LIMIT_BITS if a.aux_parent == "qwencoin" else 0x1E0FFFFF), hrp=hrp,
+                       aux_parent=a.aux_parent,
                        btc_anchor=a.btc_anchor.split(":") if a.btc_anchor else None, btc_regtest=regtest,
                        qwen_anchor=a.qwen_anchor.split(":") if a.qwen_anchor else None, qwen_regtest=qregtest,
                        sats_total=int(round(a.sats_total * D.COIN)) if a.sats_total else None,

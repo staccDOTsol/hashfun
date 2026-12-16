@@ -4,6 +4,9 @@
 
 #include <arith_uint256.h>
 #include <auxpow.h>
+#include <kernel/launch.h>
+#include <launchcurve.h>
+#include <launchyield.h>
 #include <chainparams.h>
 #include <coins.h>
 #include <consensus/merkle.h>
@@ -506,6 +509,238 @@ BOOST_FIXTURE_TEST_CASE (auxpow_pow, BasicTestingSetup)
   BOOST_CHECK (CheckProofOfWork (block, params));
   tamperWith (block.hashMerkleRoot);
   BOOST_CHECK (!CheckProofOfWork (block, params));
+}
+
+/* ************************************************************************** */
+
+namespace {
+
+int g_qwen_work_calls = 0;
+
+/** A test work function for Qwencoin parents, deliberately different from SHA256d. */
+uint256 FlipQwenWork(const CPureBlockHeader& header)
+{
+    CPureBlockHeader flipped = header;
+    flipped.nNonce ^= 0xffffffffu;
+    return flipped.GetHash();
+}
+
+uint256 CountingFlipQwenWork(const CPureBlockHeader& header)
+{
+    ++g_qwen_work_calls;
+    return FlipQwenWork(header);
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(auxpow_qwencoin_parent, BasicTestingSetup)
+{
+    SelectParams(ChainType::REGTEST);
+    Consensus::Params qparams = Params().GetConsensus();
+    qparams.launch_enabled = true;
+    qparams.launch_aux_qwencoin = true;
+    arith_uint256 pow_limit;
+    pow_limit.SetCompact(0x207fffff);
+    qparams.powLimit = ArithToUint256(pow_limit);
+    const uint32_t aux_bits = 0x2000ffff;
+    const arith_uint256 target = *DeriveTarget(aux_bits, qparams.powLimit);
+
+    auto make_child = [&](CBlockHeader& child) {
+        child.SetNull();
+        child.nVersion = 5;
+        child.nTime = 1'800'000'000;
+        child.nBits = aux_bits;
+        child.hashPrevBlock = uint256::ONE;
+        child.hashMerkleRoot = uint256::ONE;
+        child.SetBaseVersion(5, qparams.nAuxpowChainId);
+        child.SetAuxpowVersion(true);
+    };
+
+    auto build_aux = [&](CBlockHeader& child, CAuxpowBuilder& builder, CBlock& parent, bool qwen_work) {
+        const unsigned height = 3;
+        const int nonce = 7;
+        const int index = CAuxPow::getExpectedIndex(nonce, qparams.nAuxpowChainId, height);
+        const valtype aux_root = builder.buildAuxpowChain(child.GetHash(), height, index);
+        const valtype data = CAuxpowBuilder::buildCoinbaseData(true, aux_root, height, nonce);
+        builder.setCoinbase(CScript() << data);
+        parent.nBits = aux_bits;
+        parent.nNonce = 0;
+        for (;;) {
+            const uint256 value = qwen_work ? FlipQwenWork(parent) : parent.GetHash();
+            if (UintToArith256(value) <= target) break;
+            ++parent.nNonce;
+        }
+        child.SetAuxpow(builder.getUnique());
+    };
+
+    // A parent mined for Qwencoin's work is accepted; the same parent header's SHA256d hash is not.
+    CBlockHeader qchild;
+    make_child(qchild);
+    CAuxpowBuilder qbuilder(5, 42);
+    build_aux(qchild, qbuilder, qbuilder.parentBlock, true);
+    launchyield::UnloadQworkTable();
+    launchyield::SetQwenWorkForTests(&FlipQwenWork);
+    BOOST_CHECK(launchyield::QworkLoaded());
+    BOOST_CHECK(CheckProofOfWork(qchild, qparams));
+
+    // On a Bitcoin-parent launch, a Qwencoin parent is refused.
+    Consensus::Params bparams = qparams;
+    bparams.launch_aux_qwencoin = false;
+    BOOST_CHECK(!CheckProofOfWork(qchild, bparams));
+
+    // A parent mined for SHA256d is refused on a Qwencoin-parent launch.
+    CBlockHeader schild;
+    make_child(schild);
+    CAuxpowBuilder sbuilder(5, 42);
+    CBlock& sparent = sbuilder.parentBlock;
+    {
+        const unsigned height = 3;
+        const int nonce = 7;
+        const int index = CAuxPow::getExpectedIndex(nonce, qparams.nAuxpowChainId, height);
+        const valtype aux_root = sbuilder.buildAuxpowChain(schild.GetHash(), height, index);
+        const valtype data = CAuxpowBuilder::buildCoinbaseData(true, aux_root, height, nonce);
+        sbuilder.setCoinbase(CScript() << data);
+        sparent.nBits = aux_bits;
+        sparent.nNonce = 0;
+        for (;;) {
+            const uint256 hash = sparent.GetHash();
+            if (UintToArith256(hash) <= target && UintToArith256(FlipQwenWork(sparent)) > target) break;
+            ++sparent.nNonce;
+            // Avoid wasting time on the rare nonce where both work functions pass.
+        }
+        schild.SetAuxpow(sbuilder.getUnique());
+    }
+    launchyield::UnloadQworkTable();
+    BOOST_CHECK(CheckProofOfWork(schild, bparams));
+    BOOST_CHECK(!CheckProofOfWork(schild, qparams));
+
+    // The cheap structural auxpow check runs before any expensive Qwencoin work pass, and a
+    // per-message budget bounds those passes.
+    {
+        CBlockHeader bad = qchild;
+        tamperWith(bad.hashMerkleRoot);
+        launchyield::UnloadQworkTable();
+        g_qwen_work_calls = 0;
+        launchyield::SetQwenWorkForTests(&CountingFlipQwenWork);
+        BOOST_CHECK(!CheckProofOfWork(bad, qparams));
+        BOOST_CHECK_EQUAL(g_qwen_work_calls, 0);
+
+        launchyield::UnloadQworkTable();
+        g_qwen_work_calls = 0;
+        int budget = 0;
+        bool over = false;
+        BOOST_CHECK(!CheckProofOfWork(qchild, qparams, &budget, &over));
+        BOOST_CHECK(over);
+        BOOST_CHECK_EQUAL(budget, 0);
+        BOOST_CHECK_EQUAL(g_qwen_work_calls, 0);
+
+        budget = 1;
+        over = false;
+        launchyield::UnloadQworkTable();
+        BOOST_CHECK(CheckProofOfWork(qchild, qparams, &budget, &over));
+        BOOST_CHECK(!over);
+        BOOST_CHECK_EQUAL(budget, 0);
+        BOOST_CHECK_EQUAL(g_qwen_work_calls, 1);
+
+        // Without the work table, a Qwencoin parent is never accepted unverified.
+        launchyield::SetQwenWorkForTests(nullptr);
+        launchyield::UnloadQworkTable();
+        BOOST_CHECK(!launchyield::QworkLoaded());
+        BOOST_CHECK(!CheckProofOfWork(qchild, qparams));
+    }
+
+    // The widened Qwencoin-parent chain-id range reaches 0x7FFF and fits a positive signed
+    // nVersion with the auxpow flag and the curve bit; the strict chain-id check still refuses a
+    // parent whose nVersion has the child's chain id.
+    {
+        Consensus::Params hparams = qparams;
+        hparams.nAuxpowChainId = LAUNCH_CHAIN_ID_MAX;
+        CBlockHeader hchild;
+        hchild.SetNull();
+        hchild.nTime = 1'800'000'000;
+        hchild.nBits = aux_bits;
+        hchild.hashPrevBlock = uint256::ONE;
+        hchild.hashMerkleRoot = uint256::ONE;
+        hchild.SetBaseVersion(4, hparams.nAuxpowChainId);
+        hchild.nVersion |= LAUNCH_VERSION_QWEN;
+        hchild.SetAuxpowVersion(true);
+        BOOST_CHECK_GT(hchild.nVersion, 0);
+        BOOST_CHECK_EQUAL(hchild.GetChainId(), LAUNCH_CHAIN_ID_MAX);
+        BOOST_CHECK_EQUAL(hchild.GetBaseVersion(), 4);
+        BOOST_CHECK(hchild.IsAuxpow());
+        BOOST_CHECK((hchild.nVersion & LAUNCH_VERSION_QWEN) != 0);
+
+        CAuxpowBuilder hbuilder(5, 42);
+        const unsigned height = 3;
+        const int nonce = 7;
+        const int index = CAuxPow::getExpectedIndex(nonce, hparams.nAuxpowChainId, height);
+        const valtype aux_root = hbuilder.buildAuxpowChain(hchild.GetHash(), height, index);
+        const valtype data = CAuxpowBuilder::buildCoinbaseData(true, aux_root, height, nonce);
+        hbuilder.setCoinbase(CScript() << data);
+        CBlock& hparent = hbuilder.parentBlock;
+        hparent.nBits = aux_bits;
+        hparent.nNonce = 0;
+        while (UintToArith256(FlipQwenWork(hparent)) > target) ++hparent.nNonce;
+        hchild.SetAuxpow(hbuilder.getUnique());
+        launchyield::UnloadQworkTable();
+        launchyield::SetQwenWorkForTests(&FlipQwenWork);
+        BOOST_CHECK(CheckProofOfWork(hchild, hparams));
+
+        // A parent with the same huge chain id is refused by CAuxPow::check (strict chain id).
+        Consensus::Params same = hparams;
+        CBlockHeader hchild2;
+        hchild2.SetNull();
+        hchild2.nTime = 1'800'000'000;
+        hchild2.nBits = aux_bits;
+        hchild2.hashPrevBlock = uint256::ONE;
+        hchild2.hashMerkleRoot = uint256::ONE;
+        hchild2.SetBaseVersion(4, same.nAuxpowChainId);
+        hchild2.nVersion |= LAUNCH_VERSION_QWEN;
+        hchild2.SetAuxpowVersion(true);
+        CAuxpowBuilder sames(4, LAUNCH_CHAIN_ID_MAX);
+        const int same_index = CAuxPow::getExpectedIndex(nonce, same.nAuxpowChainId, height);
+        const valtype same_root = sames.buildAuxpowChain(hchild2.GetHash(), height, same_index);
+        const valtype same_data = CAuxpowBuilder::buildCoinbaseData(true, same_root, height, nonce);
+        sames.setCoinbase(CScript() << same_data);
+        CBlock& same_parent = sames.parentBlock;
+        same_parent.nBits = aux_bits;
+        same_parent.nNonce = 0;
+        while (UintToArith256(FlipQwenWork(same_parent)) > target) ++same_parent.nNonce;
+        hchild2.SetAuxpow(sames.getUnique());
+        BOOST_CHECK_EQUAL(same_parent.GetChainId(), LAUNCH_CHAIN_ID_MAX);
+        BOOST_CHECK(!hchild2.auxpow->check(hchild2.GetHash(), hchild2.GetChainId(), same));
+        BOOST_CHECK(!CheckProofOfWork(hchild2, same));
+    }
+    launchyield::SetQwenWorkForTests(nullptr);
+    launchyield::UnloadQworkTable();
+}
+
+BOOST_FIXTURE_TEST_CASE(auxpow_chain_id_encoding_and_pre_graduation_policy, BasicTestingSetup)
+{
+    // Max encodable chain id and low flag bits.
+    CPureBlockHeader maxhdr;
+    maxhdr.SetBaseVersion(4, LAUNCH_CHAIN_ID_MAX);
+    maxhdr.SetAuxpowVersion(true);
+    maxhdr.nVersion |= LAUNCH_VERSION_QWEN;
+    BOOST_CHECK_GT(maxhdr.nVersion, 0);
+    BOOST_CHECK_EQUAL(maxhdr.GetChainId(), LAUNCH_CHAIN_ID_MAX);
+    BOOST_CHECK_EQUAL(maxhdr.GetBaseVersion(), 4);
+    BOOST_CHECK(maxhdr.IsAuxpow());
+    BOOST_CHECK_EQUAL(CPureBlockHeader::GetBaseVersion(maxhdr.nVersion), 4);
+    CPureBlockHeader parent;
+    parent.nVersion = 0x20000000; // a BIP9 Qwencoin/Bitcoin parent header
+    BOOST_CHECK_EQUAL(parent.GetChainId(), LAUNCH_CHAIN_ID_PARENT_MIN);
+    BOOST_CHECK(LAUNCH_CHAIN_ID_PARENT_MIN <= parent.GetChainId() && parent.GetChainId() <= LAUNCH_CHAIN_ID_PARENT_MAX);
+
+    SelectParams(ChainType::REGTEST);
+    Consensus::Params params = Params().GetConsensus();
+    params.launch_enabled = true;
+    params.launch_aux_qwencoin = false;
+    BOOST_CHECK(!LaunchAuxpowBeforeGraduationAllowed(params));
+    params.launch_aux_qwencoin = true;
+    BOOST_CHECK(LaunchAuxpowBeforeGraduationAllowed(params));
+    params.launch_enabled = false;
+    BOOST_CHECK(!LaunchAuxpowBeforeGraduationAllowed(params));
 }
 
 /* ************************************************************************** */

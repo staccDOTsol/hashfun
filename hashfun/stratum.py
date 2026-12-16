@@ -7,9 +7,10 @@ Two job sources share one stratum frontend:
                   commitment. Solo/non-custodial: each miner's coinbase pays the
                   address it authorized with.
   MergedSource  - BTC parent (stock bitcoind GBT) with an AuxPoW commitment to
-                  every *graduated* launch in the parent coinbase. A share that
-                  meets a child's target is submitted there via submitauxblock;
-                  one that meets BTC's target goes to bitcoind.
+                  every launch whose next block may be merge-mined in the
+                  parent coinbase. A share that meets a child's target is
+                  submitted there via submitauxblock; one that meets BTC's
+                  target goes to bitcoind.
 
 Usernames: "<payout_address>[.<worker>]". For merged mining the parent payout is
 the username address; child payouts default to the pool config's aux_payout map
@@ -153,12 +154,15 @@ def _gbt_txs(tmpl):
 
 
 class AuxSet:
-    """Graduated launches merge-mined on top of whatever parent a source is mining.
+    """Launches merge-mined on top of whatever parent a source is mining.
 
-    The parent only has to be a SHA256d header whose coinbase carries the commitment and whose
-    chain id differs from the child's, so it can be a BTC block (MergedSource) or a presale
-    block of another launch (LaunchSource): hash paid for one launch's curve secures every
-    graduated launch for free."""
+    The parent only has to be a header whose work value the child accepts and whose coinbase
+    carries the commitment and whose chain id differs from the child's, so it can be a BTC block
+    (MergedSource) or a presale block of another launch (LaunchSource): hash paid for one launch's
+    curve secures every eligible launch for free. A Bitcoin-parent child is eligible only after
+    graduation; a Qwencoin-parent fork is eligible from its first block (its launch info says
+    next.auxpow_allowed = true), so a Qwencoin proof of work can secure every per-human fork
+    without a standalone bootstrap."""
 
     def __init__(self, children: Optional[Dict[str, dict]] = None):
         """children: ticker -> {"rpc": RPC, "hrp": str, "payout": address}"""
@@ -166,12 +170,13 @@ class AuxSet:
         self.aux: Dict[str, dict] = {}
 
     async def collect(self) -> bool:
-        """Fetch aux work from every graduated child. True if the set changed."""
+        """Fetch aux work from every child whose next block may be merge-mined. True if the set changed."""
         aux = {}
         for ticker, c in self.children.items():
             try:
                 info = await asyncio.to_thread(c["rpc"].getlaunchinfo)
-                if info["graduated"]:
+                allowed = (info.get("next") or {}).get("auxpow_allowed", info.get("graduated"))
+                if allowed:
                     aux[ticker] = await asyncio.to_thread(c["rpc"].createauxblock, c["payout"])
             except Exception as e:  # a child node being down must not stop the parent
                 log.debug("[%s] no aux block: %s", ticker, e)
@@ -381,7 +386,7 @@ class LaunchSource(JobSource):
 
 
 class MergedSource(JobSource):
-    """BTC parent + AuxPoW commitments to graduated launches."""
+    """BTC parent + AuxPoW commitments to launches whose next block may be merge-mined."""
 
     def __init__(self, parent: RPC, parent_hrp: str, children: Dict[str, dict], default_payout: str = None):
         """children: ticker -> {"rpc": RPC, "hrp": str, "payout": address}"""

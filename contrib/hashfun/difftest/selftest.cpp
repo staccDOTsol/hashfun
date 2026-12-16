@@ -99,6 +99,9 @@ struct Case {
 };
 
 struct LaunchSpec {
+    int version{3};
+    std::string pow_limit{"0x207fffff"};
+    std::string aux_parent{"bitcoin"};
     std::string virtual_work{"40"};
     int64_t virtual_tokens{100000000000000};   // 1,000,000 coins
     int64_t graduation_tokens{70000000000000}; //   700,000 coins: W_g = ceil(0.7 * 40 / 0.3) = 94 hashes
@@ -112,13 +115,13 @@ std::unique_ptr<const CChainParams> MakeLaunch(const LaunchSpec& spec)
 {
     for (uint32_t nonce = 0; nonce < 1000; ++nonce) {
         UniValue o(UniValue::VOBJ);
-        o.pushKV("version", 3);
+        o.pushKV("version", spec.version);
         o.pushKV("name", "Self Test");
         o.pushKV("ticker", "SELF");
         o.pushKV("hrp", "self");
         o.pushKV("genesis_time", 1794000000);
         o.pushKV("genesis_nonce", static_cast<int64_t>(nonce));
-        o.pushKV("pow_limit_bits", "0x207fffff");
+        o.pushKV("pow_limit_bits", spec.pow_limit);
         o.pushKV("target_spacing", 5);
         o.pushKV("lwma_window", 90);
         o.pushKV("virtual_work", spec.virtual_work);
@@ -148,6 +151,7 @@ std::unique_ptr<const CChainParams> MakeLaunch(const LaunchSpec& spec)
         o.pushKV("qwen_confs", spec.qwen_confs);
         o.pushKV("creator_qwen_script", "0014c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2");
         o.pushKV("qwen_regtest", true);
+        if (spec.version >= 4) o.pushKV("aux_parent", spec.aux_parent);
         std::string error;
         const auto d = ParseLaunchDescriptor(o.write(), error);
         if (!d) throw std::runtime_error("selftest descriptor: " + error);
@@ -761,6 +765,119 @@ void TestQwenRules(Report& report)
     launchyield::SetQwenWorkForTests(nullptr);
 }
 
+uint256 SelftestFlipWork(const CPureBlockHeader& header)
+{
+    CPureBlockHeader flipped = header;
+    flipped.nNonce ^= 0xffffffffu;
+    return flipped.GetHash();
+}
+
+void TestAuxParent(Report& report)
+{
+    // Version 4: aux_parent qwencoin, and its cheap parent-work helper with a test stand-in.
+    {
+        Case t{report, "aux parent: descriptor version 4 and Qwencoin parent work"};
+        LaunchSpec v4;
+        v4.version = 4;
+        v4.aux_parent = "qwencoin";
+        v4.pow_limit = "0x207fffff";
+        v4.virtual_work = "1";
+        v4.graduation_tokens = 1;
+        auto qparams = MakeLaunch(v4);
+        const Consensus::Params& qc = qparams->GetConsensus();
+        t.Expect(qc.launch_aux_qwencoin, "aux_parent qwencoin reaches the consensus parameters");
+        t.Expect(qparams->GetLaunch() && qparams->GetLaunch()->aux_parent == AuxParent::QWENCOIN, "descriptor keeps aux_parent");
+        LaunchSpec v3;
+        v3.pow_limit = "0x207fffff";
+        auto p3 = MakeLaunch(v3);
+        t.Expect(!p3->GetConsensus().launch_aux_qwencoin, "version 3 stays on Bitcoin");
+        t.Expect(p3->GetLaunch() && p3->GetLaunch()->version == 3, "version 3 descriptor stays 3");
+        LaunchSpec v4b = v4;
+        v4b.aux_parent = "bitcoin";
+        auto pb = MakeLaunch(v4b);
+        t.Expect(!pb->GetConsensus().launch_aux_qwencoin, "aux_parent bitcoin keeps SHA256d parents");
+        t.Expect(pb->GenesisBlock().GetHash() != qparams->GenesisBlock().GetHash(), "aux_parent is part of the launch id");
+        t.Equal(LaunchChainId(*qparams->GetLaunch()), qc.nAuxpowChainId, "descriptor chain id reaches the consensus parameters");
+        t.Expect(qc.nAuxpowChainId >= 1 && qc.nAuxpowChainId <= LAUNCH_CHAIN_ID_MAX &&
+                     !(qc.nAuxpowChainId >= LAUNCH_CHAIN_ID_PARENT_MIN && qc.nAuxpowChainId <= LAUNCH_CHAIN_ID_PARENT_MAX),
+                 "a Qwencoin-parent chain id is in the widened encodable range, outside the parent BIP9 range");
+        t.Expect(p3->GetConsensus().nAuxpowChainId >= 1 && p3->GetConsensus().nAuxpowChainId <= LAUNCH_CHAIN_ID_BITCOIN_MAX,
+                 "version 3 stays in the old [1, 0x1FFE] chain-id range");
+        t.Expect(pb->GetConsensus().nAuxpowChainId >= 1 && pb->GetConsensus().nAuxpowChainId <= LAUNCH_CHAIN_ID_BITCOIN_MAX,
+                 "aux_parent bitcoin stays in the old [1, 0x1FFE] chain-id range");
+        t.Expect(LaunchAuxpowBeforeGraduationAllowed(qc), "a Qwencoin-parent launch allows merge-mining before graduation");
+        t.Expect(!LaunchAuxpowBeforeGraduationAllowed(p3->GetConsensus()), "version 3 refuses merge-mining before graduation");
+        t.Expect(!LaunchAuxpowBeforeGraduationAllowed(pb->GetConsensus()), "aux_parent bitcoin refuses merge-mining before graduation");
+        {
+            // The max encodable chain id 0x7FFF with base version 4, auxpow flag, and curve bit.
+            CPureBlockHeader maxhdr;
+            maxhdr.SetBaseVersion(4, LAUNCH_CHAIN_ID_MAX);
+            maxhdr.SetAuxpowVersion(true);
+            maxhdr.nVersion |= LAUNCH_VERSION_QWEN;
+            t.Expect(maxhdr.nVersion > 0 && maxhdr.GetChainId() == LAUNCH_CHAIN_ID_MAX, "chain id 0x7FFF encodes in a positive int32 nVersion");
+            t.Expect(maxhdr.GetBaseVersion() == 4 && maxhdr.IsAuxpow() && (maxhdr.nVersion & LAUNCH_VERSION_QWEN),
+                     "auxpow flag, curve bit and base version do not disturb the chain id");
+        }
+        {
+            Chain cq{*qparams}, c3{*p3}, cb{*pb};
+            t.Expect(!LaunchAuxpowRequired(false, cq.idx.back().get(), qc), "before graduation a Qwencoin-parent launch allows the first standalone block");
+            CBlockIndex* first = cq.Add(false, 0x207fffff);
+            t.Expect(LaunchGraduatedAt(first, qc), "the first block graduates (W_g = 1)");
+            t.Expect(LaunchAuxpowRequired(false, first, qc), "after graduation a Qwencoin-parent block must be merge-mined");
+            t.Expect(!LaunchAuxpowRequired(true, first, qc), "a merge-mined block is allowed");
+            t.Expect(!LaunchAuxpowRequired(false, c3.idx.back().get(), p3->GetConsensus()), "version 3 keeps standalone blocks");
+            t.Expect(!LaunchAuxpowRequired(false, cb.idx.back().get(), pb->GetConsensus()), "Bitcoin-parent launches keep standalone blocks");
+        }
+
+        CPureBlockHeader parent;
+        parent.nVersion = 0x20000000;
+        parent.hashMerkleRoot = uint256::ONE;
+        parent.nTime = 1800000000;
+        parent.nBits = 0x2000ffff;
+        parent.nNonce = 0;
+        arith_uint256 target;
+        target.SetCompact(0x2000ffff);
+        while (UintToArith256(SelftestFlipWork(parent)) > target) ++parent.nNonce;
+
+        launchyield::UnloadQworkTable();
+        launchyield::SetQwenWorkForTests(&SelftestFlipWork);
+        const uint256 pow_limit{uint256::FromHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff").value()};
+        t.Expect(launchyield::CheckQwenAuxParentWork(parent, 0x2000ffff, pow_limit), "a Qwencoin parent's work value is compared with the child's nBits");
+        int budget = 0;
+        bool over = false;
+        t.Expect(!launchyield::CheckQwenAuxParentWork(parent, 0x2000ffff, pow_limit, &budget, &over) && over, "an exhausted budget refuses without a pass");
+        budget = 1;
+        over = false;
+        t.Expect(launchyield::CheckQwenAuxParentWork(parent, 0x2000ffff, pow_limit, &budget, &over) && !over && budget == 0,
+                 "one pass takes one from the budget");
+
+        // The draw seed of a merge-mined block uses the parent's work value, not a Qwencoin
+        // parent's SHA256d hash.
+        LaunchSpec spec;
+        spec.version = 4;
+        spec.aux_parent = "qwencoin";
+        spec.pow_limit = "0x207fffff";
+        Sim sim{spec};
+        for (int h = 1; h <= 6; ++h) sim.Mine(false);
+        CBlock block = sim.Build(false);
+        block.nVersion |= 0x100;
+        CPureBlockHeader& p = CAuxPow::initAuxPow(block);
+        p = parent;
+        const uint256 expected = launchyield::DrawSeed(sim.c.launch_id, SelftestFlipWork(parent));
+        const uint256 wrong = launchyield::DrawSeed(sim.c.launch_id, parent.GetHash());
+        t.Expect(expected != wrong, "the parent's work value and its hash differ");
+        sim.Push(block);
+        t.Expect(sim.ys.At(1)->draw_known, "block 7 makes block 1's draw");
+        t.Equal(sim.ys.At(1)->seed.GetHex(), expected.GetHex(), "the draw seed is the Qwencoin work value of the parent header");
+        launchyield::SetQwenWorkForTests(nullptr);
+        launchyield::UnloadQworkTable();
+        t.Expect(!launchyield::QworkLoaded(), "the table is not loaded after the stand-in ends");
+        t.Expect(!launchyield::CheckQwenAuxParentWork(parent, 0x2000ffff, pow_limit), "without the table no Qwencoin parent work is accepted");
+        uint256 out;
+        t.Expect(!launchyield::AuxParentWorkValue(parent, true, out), "and no work value falls back to anything");
+    }
+}
+
 void TestState(Report& report)
 {
     using launchyield::Payee;
@@ -1177,6 +1294,7 @@ UniValue RunSelfTest(const std::string& table, const std::string& vectors)
     guarded("relay", [&] { TestRelay(report); });
     guarded("qwen rules", [&] { TestQwenRules(report); });
     guarded("state", [&] { TestState(report); });
+    guarded("aux parent", [&] { TestAuxParent(report); });
     guarded("table", [&] { TestTable(report, table, vectors); });
     launchyield::UnloadQworkTable();
     LaunchCurveCacheClear();

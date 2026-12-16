@@ -1557,23 +1557,28 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // header's proof of work is a pass through the weights of a language model. Without that
     // table no Qwencoin header can be checked, and what a node makes of such a header is consensus
     // on the launch (launchyieldstate.h), so the node does not start without it.
-    if (const auto& consensus{chainparams.GetConsensus()}; consensus.launch_enabled && !consensus.launch_qwen_regtest) {
+    if (const auto& consensus{chainparams.GetConsensus()};
+        consensus.launch_enabled && (!consensus.launch_qwen_regtest || consensus.launch_aux_qwencoin)) {
         const fs::path table{AbsPathForConfigVal(args, args.GetPathArg("-qwork", "qwork.bin"), /*net_specific=*/false)};
-        static const std::string how{"This launch has a QWEN curve, and checking a Qwencoin header takes Qwencoin's work table (qwork.bin, 528 MB, sha256 "
+        static const std::string how{"This launch checks Qwencoin proof of work, which takes Qwencoin's work table (qwork.bin, 528 MB, sha256 "
                                      "8f53884f7727e80b86f3ddf288d3c3f0f998f1c63b8cd4f0bdad182ddd3f2c03). Get it with `hashfun qwork fetch` (or from "
                                      "https://huggingface.co/staccs/qwencoin/resolve/main/qwork.bin) and start with -qwork=<file>"};
         if (const std::string problem{launchyield::LoadQworkTable(fs::PathToString(table))}; !problem.empty()) {
             return InitError(Untranslated(strprintf("%s. %s.", problem, how)));
         }
-        CPureBlockHeader anchor;
-        DataStream ss{consensus.launch_qwen_anchor_header};
-        ss >> anchor;
-        if (!launchyield::CheckQwenWork(anchor)) {
-            return InitError(Untranslated(strprintf("The launch file's Qwencoin anchor (qwen_anchor_header, block %s) does not carry the work its own difficulty bits ask for: it is not a Qwencoin header, and no Qwencoin payment could ever be proven on this launch. The launch file must be created again.",
-                                                    anchor.GetHash().GetHex())));
+        if (!consensus.launch_qwen_regtest) {
+            CPureBlockHeader anchor;
+            DataStream ss{consensus.launch_qwen_anchor_header};
+            ss >> anchor;
+            if (!launchyield::CheckQwenWork(anchor)) {
+                return InitError(Untranslated(strprintf("The launch file's Qwencoin anchor (qwen_anchor_header, block %s) does not carry the work its own difficulty bits ask for: it is not a Qwencoin header, and no Qwencoin payment could ever be proven on this launch. The launch file must be created again.",
+                                                        anchor.GetHash().GetHex())));
+            }
+            LogInfo("Qwencoin work table %s: checksum %016x; the launch's Qwencoin anchor %s at height %d has work value %s\n", fs::PathToString(table),
+                    launchyield::QWORK_CHECKSUM, anchor.GetHash().GetHex(), consensus.launch_qwen_anchor_height, launchyield::QwenWorkValue(anchor).GetHex());
+        } else {
+            LogInfo("Qwencoin work table %s: checksum %016x (aux_parent qwencoin)\n", fs::PathToString(table), launchyield::QWORK_CHECKSUM);
         }
-        LogInfo("Qwencoin work table %s: checksum %016x; the launch's Qwencoin anchor %s at height %d has work value %s\n", fs::PathToString(table),
-                launchyield::QWORK_CHECKSUM, anchor.GetHash().GetHex(), consensus.launch_qwen_anchor_height, launchyield::QwenWorkValue(anchor).GetHex());
         // Work values are kept across restarts: the leg's state is rebuilt from the launch's blocks
         // at every start, and every relayed Qwencoin header would cost its pass again.
         const fs::path values{args.GetDataDirNet() / "qwork_values.dat"};

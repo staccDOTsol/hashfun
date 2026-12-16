@@ -419,8 +419,10 @@ BlockValidationState TestBlockValidity(
     bool check_pow,
     bool check_merkle_root) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
-/** Check that the proof of work on each blockheader matches the value in nBits */
-bool HasValidProofOfWork(std::span<const CBlockHeader> headers, const Consensus::Params& consensusParams);
+/** Check that the proof of work on each blockheader matches the value in nBits.
+ * qwork_budget, when given, bounds Qwencoin AuxPoW parent work passes over the whole span. */
+bool HasValidProofOfWork(std::span<const CBlockHeader> headers, const Consensus::Params& consensusParams,
+                         int* qwork_budget = nullptr, bool* over_budget = nullptr);
 
 /** Check if a block has been mutated (with respect to its merkle root and witness commitments). */
 bool IsBlockMutated(const CBlock& block, bool check_witness_root);
@@ -432,9 +434,12 @@ arith_uint256 CalculateClaimedHeadersWork(std::span<const CBlockHeader> headers)
  * Check proof-of-work of a block header, taking auxpow into account.
  * @param block The block header.
  * @param params Consensus parameters.
+ * @param qwork_budget Optional bound on Qwencoin AuxPoW parent work passes.
+ * @param over_budget Set when the check failed only because the budget was exhausted.
  * @return True iff the PoW is correct.
  */
-bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params);
+bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params,
+                      int* qwork_budget = nullptr, bool* over_budget = nullptr);
 
 enum class VerifyDBResult {
     SUCCESS,

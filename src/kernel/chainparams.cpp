@@ -902,6 +902,7 @@ public:
         consensus.launch_qwen_anchor_height = LaunchInt(d.qwen_anchor_height, "qwen_anchor_height");
         consensus.launch_qwen_anchor_period_time = d.qwen_anchor_period_time;
         consensus.launch_qwen_regtest = d.qwen_regtest;
+        consensus.launch_aux_qwencoin = d.aux_parent == AuxParent::QWENCOIN;
 
         const auto magic = LaunchMessageStart(d);
         std::copy(magic.begin(), magic.end(), pchMessageStart.begin());

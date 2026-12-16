@@ -161,7 +161,16 @@ void LaunchYieldState::Connect(const CBlock& block, const CBlockIndex* pindex, c
     const int drawn = height - DRAW_DELAY;
     if (drawn >= 1 && m_info[drawn].curve) {
         Info& d = m_info[drawn];
-        const uint256 work_hash = block.auxpow ? block.auxpow->getParentBlockHash() : cur.hash;
+        uint256 work_hash = cur.hash;
+        if (block.auxpow) {
+            // The hash that carried this block's work: the parent's SHA256d hash on Bitcoin, or
+            // its Qwencoin work value on a Qwencoin parent (a Qwencoin parent's own hash does not
+            // carry its proof of work). Never fall back to an unverified parent hash.
+            if (!launchyield::AuxParentWorkValue(block.auxpow->getParentBlock(), params.launch_aux_qwencoin, work_hash)) {
+                LogError("hashfun: block %d: Qwencoin AuxPoW parent work is unavailable for the draw seed\n", height);
+                work_hash = uint256{};
+            }
+        }
         d.seed = launchyield::DrawSeed(params.launch_id, work_hash);
         const bool qwen = d.quote == LaunchCurve::QWEN;
         const launchyield::Draw draw = launchyield::ComputeDraw(d.owed, qwen ? params.launch_qwen_min_payment : params.launch_sats_min_payment, d.seed);

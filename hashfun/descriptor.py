@@ -17,13 +17,42 @@ RESERVED_HRPS = {"bc", "tb", "bcrt", "ltc", "tltc", "rltc", "nc", "tn", "ncrt"}
 BTC_PREFIXES = {0, 5, 111, 196}
 # The descriptor format (LAUNCH_DESCRIPTOR_VERSION in src/kernel/launch.h). It is hashed into the
 # launch id and names the rule set: 1 = the pre-release rules, 2 = the sats leg drawn over live coins,
-# 3 = two curves: every launch is quoted in BTC and in QWEN (contrib/hashfun/TWIN.md).
-VERSION = 3
+# 3 = two curves: every launch is quoted in BTC and in QWEN (contrib/hashfun/TWIN.md);
+# 4 = version 3 plus aux_parent: which chain merge-mined blocks take their work from.
+VERSION = 4
+MIN_VERSION = 3
 # A launch that is not a test launch: MIN_FTL <= ftl < 6 * target_spacing (why: launch.h).
 MIN_FTL = 10
 MAX_FTL = 7200
 BTC_POW_LIMIT_BITS = 0x1D00FFFF  # Bitcoin's easiest difficulty: no mainnet header is easier
 QWEN_POW_LIMIT_BITS = 0x2000FFFF  # Qwencoin's: 256 expected passes through the weights per block
+AUX_PARENTS = ("bitcoin", "qwencoin")
+# AuxPoW chain-id ranges. The chain id is nVersion / 2^16 in a signed 32-bit nVersion; the low 16
+# bits hold the base version (bits 0..7), auxpow flag (bit 8) and curve bit (bit 9), so the largest
+# positive chain id is 0x7FFF. Bitcoin-parent and version 3 launches keep [1, 0x1FFE] bit for bit,
+# below every BIP9/version-rolled parent's chain id (0x2000..0x3FFF). Version 4 aux_parent qwencoin
+# widens to [1, 0x1FFF] and [0x4000, 0x7FFF], still avoiding 0x2000..0x3FFF because a BIP9 or
+# version-rolled Qwencoin parent can collide there under the strict chain-id check.
+CHAIN_ID_MAX = 0x7FFF
+CHAIN_ID_BITCOIN_MAX = 0x1FFE
+CHAIN_ID_QWEN_LOW_MAX = 0x1FFF
+CHAIN_ID_QWEN_HIGH_MIN = 0x4000
+CHAIN_ID_PARENT_MIN = 0x2000
+CHAIN_ID_PARENT_MAX = 0x3FFF
+CHAIN_ID_RESERVED = (1, 98, 4096)
+
+
+def chain_id_allowed(cid: int, qwencoin: bool = True) -> bool:
+    """Whether cid lies in the encodable chain-ID range for that parent type."""
+    if not isinstance(cid, int) or isinstance(cid, bool) or not 1 <= cid <= CHAIN_ID_MAX:
+        return False
+    if cid in CHAIN_ID_RESERVED:
+        return False
+    if not qwencoin:
+        return cid <= CHAIN_ID_BITCOIN_MAX
+    return cid <= CHAIN_ID_QWEN_LOW_MAX or CHAIN_ID_QWEN_HIGH_MIN <= cid <= CHAIN_ID_MAX
+
+
 # The two quotes of a launch. A block mined before graduation is on exactly one curve: bit 9 of its
 # header's version says which (set: the QWEN curve), and it owes that curve's asset.
 QUOTES = ("btc", "qwen")
@@ -98,6 +127,8 @@ class Launch:
     qwen_confs: int = 6
     creator_qwen_script: bytes = b""
     qwen_regtest: bool = False
+    # Merge-mining parent chain (descriptor version 4). Version 3 always uses Bitcoin.
+    aux_parent: str = "bitcoin"
     # SHA256 of the launch's metadata (picture, blurb, links: see meta.py). Hashed into the id only
     # when set, so a launch without metadata keeps the id it always had. The bytes ride in the
     # launch file as `metadata`; they are not consensus data and the node never reads them.
@@ -128,7 +159,8 @@ class Launch:
                 u32(self.qwen_anchor_height) + self.qwen_anchor_header + u32(self.qwen_anchor_period_time) +
                 struct.pack("<q", self.qwen_num) + u32(self.qwen_shift) + struct.pack("<q", self.qwen_min_payment) +
                 u32(self.qwen_confs) + vs(self.creator_qwen_script) + bytes([1 if self.qwen_regtest else 0]) +
-                (self.meta if any(self.meta) else b""))
+                (self.meta if any(self.meta) else b"") +
+                (bytes([0 if self.aux_parent == "bitcoin" else 1]) if self.version >= 4 else b""))
 
     @property
     def id(self) -> bytes:
@@ -149,8 +181,15 @@ class Launch:
     @property
     def chain_id(self) -> int:
         h = self._derive(b"hashfun-chainid")
-        cid = (h[0] | (h[1] << 8)) % 0x1FFE + 1
-        if cid in (1, 98, 4096):
+        v = h[0] | (h[1] << 8)
+        if self.version >= 4 and self.aux_parent == "qwencoin":
+            low_count = CHAIN_ID_QWEN_LOW_MAX                         # 1..0x1FFF
+            high_count = CHAIN_ID_MAX - CHAIN_ID_QWEN_HIGH_MIN + 1    # 0x4000..0x7FFF
+            idx = v % (low_count + high_count)
+            cid = idx + 1 if idx < low_count else CHAIN_ID_QWEN_HIGH_MIN + (idx - low_count)
+        else:
+            cid = v % 0x1FFE + 1   # version 3 and aux_parent bitcoin: bit for bit the old mapping
+        if cid in CHAIN_ID_RESERVED:
             cid += 1
         return cid
 
@@ -380,6 +419,7 @@ class Launch:
             "qwen_shift": self.qwen_shift, "qwen_min_payment": self.qwen_min_payment, "qwen_confs": self.qwen_confs,
             **({"creator_qwen_script": self.creator_qwen_script.hex()} if self.creator_qwen_script else {}),
             "qwen_regtest": self.qwen_regtest,
+            **({"aux_parent": self.aux_parent} if self.version >= 4 else {}),
             **({"meta": self.meta.hex()} if any(self.meta) else {}),
             **({"p2p_port": self.p2p_port} if self.p2p_port else {}),
             **({"rpc_port": self.rpc_port} if self.rpc_port else {}), "seeds": self.seeds,
@@ -587,7 +627,7 @@ def _check_version(version: int):
     if version == 2:
         raise DescriptorError("version: 2 is the earlier rule set with one curve, quoted in BTC only. This launch file "
                               "must be created again (hashfun launch new)")
-    if version != VERSION:
+    if version < MIN_VERSION or version > VERSION:
         raise DescriptorError("unsupported descriptor version")
 
 
@@ -713,6 +753,15 @@ def parse(text_or_obj) -> Launch:
     qwen_confs = _int(o, "qwen_confs", MAX_QWEN_CONFS, 6)
     creator_qwen_script = _hexbytes(o, "creator_qwen_script", 1, 80, b"")
     qwen_regtest = _bool(o, "qwen_regtest")
+    aux_parent = o.get("aux_parent")
+    if aux_parent is None:
+        aux_parent = "bitcoin"
+    elif not isinstance(aux_parent, str):
+        raise DescriptorError("aux_parent: expected string")
+    elif aux_parent not in AUX_PARENTS:
+        raise DescriptorError('aux_parent: expected "bitcoin" or "qwencoin"')
+    if version < 4 and aux_parent != "bitcoin":
+        raise DescriptorError("aux_parent: qwencoin requires descriptor version 4")
     meta = _hexbytes(o, "meta", 32, 32, bytes(32))
     metadata = o.get("metadata")  # carried, never judged here: the node ignores it too
     d = Launch(
@@ -727,7 +776,7 @@ def parse(text_or_obj) -> Launch:
         creator_btc_script=creator_btc_script, btc_regtest=btc_regtest, qwen_anchor_height=qwen_anchor_height,
         qwen_anchor_header=qwen_anchor_header, qwen_anchor_period_time=qwen_anchor_period_time, qwen_num=qwen_num,
         qwen_shift=qwen_shift, qwen_min_payment=qwen_min_payment, qwen_confs=qwen_confs,
-        creator_qwen_script=creator_qwen_script, qwen_regtest=qwen_regtest, meta=meta, p2p_port=p2p_port,
+        creator_qwen_script=creator_qwen_script, qwen_regtest=qwen_regtest, aux_parent=aux_parent, meta=meta, p2p_port=p2p_port,
         rpc_port=rpc_port, metadata=metadata if isinstance(metadata, dict) else None,
     )
     # ---- checking, in the node's order: the two legs, then the seeds, then everything else
@@ -816,6 +865,10 @@ def _validate_legs(d: Launch):
 
 def _validate_rest(d: Launch):
     _check_version(d.version)
+    if d.aux_parent not in AUX_PARENTS:
+        raise DescriptorError('aux_parent: expected "bitcoin" or "qwencoin"')
+    if d.version < 4 and d.aux_parent != "bitcoin":
+        raise DescriptorError("aux_parent: qwencoin requires descriptor version 4")
     try:
         name_bytes = len(d.name.encode("utf-8"))
     except UnicodeEncodeError:
@@ -830,6 +883,9 @@ def _validate_rest(d: Launch):
         raise DescriptorError("pubkey_prefix/script_prefix: must differ from each other and from Bitcoin's")
     if d.pow_limit_bits & 0x00800000 or bits_to_target(d.pow_limit_bits) == 0 or bits_to_target(d.pow_limit_bits) >= 2**256:
         raise DescriptorError("pow_limit_bits: invalid compact target")
+    if d.aux_parent == "qwencoin" and bits_to_target(d.pow_limit_bits) < bits_to_target(QWEN_POW_LIMIT_BITS):
+        raise DescriptorError("pow_limit_bits: for aux_parent qwencoin, difficulty may be no harder than Qwencoin's "
+                              "limit (0x2000ffff)")
     # Block times are whole seconds and LWMA counts every solvetime as at least 1 s, so with
     # T = 1 no window can ever look faster than the target and difficulty could never rise.
     if d.target_spacing < 2:
@@ -1073,9 +1129,9 @@ TEST_QWEN_CONFS = 2                # of a regtest QWEN leg: not btc_confs' 1, so
 
 def make(name: str, ticker: str, creator_script: bytes, graduation_hashes: int, *, supply_coins=DEFAULT_SUPPLY_COINS,
          creator_fee_bps=100, target_spacing=5, lwma_window=90, ftl=None, test=False, tail_years=8,
-         pow_limit_bits=0x1E0FFFFF, genesis_time=None, hrp=None, btc_anchor=None, sats_total=None,
+         pow_limit_bits=None, genesis_time=None, hrp=None, btc_anchor=None, sats_total=None,
          creator_btc_script=None, btc_regtest=None, qwen_anchor=None, qwen_total=None, creator_qwen_script=None,
-         qwen_regtest=None, qwen_confs=None, metadata=None, _validate=True) -> Launch:
+         qwen_regtest=None, qwen_confs=None, metadata=None, aux_parent="bitcoin", _validate=True) -> Launch:
     """Build a descriptor with pump.fun-proportioned curves and a tail that emits
     the rest of the supply over `tail_years` with 4 halvings-ish.
 
@@ -1089,6 +1145,8 @@ def make(name: str, ticker: str, creator_script: bytes, graduation_hashes: int, 
     (btc_regtest follows `test`, qwen_regtest follows btc_regtest unless said) is filled with test
     values where nothing is given. qwen_confs, when not named: qwen_confs_for(qwen_total) on a real
     Qwencoin (it refuses a total it cannot cover), 2 on regtest."""
+    if pow_limit_bits is None:
+        pow_limit_bits = QWEN_POW_LIMIT_BITS if aux_parent == "qwencoin" else 0x1E0FFFFF
     t0 = supply_coins * COIN
     g = t0 * PUMP_RATIO_G // PUMP_RATIO_T
     # V0 so that W_g == graduation_hashes (approximately; W_g = ceil(G*V0/(T0-G))).
@@ -1102,7 +1160,8 @@ def make(name: str, ticker: str, creator_script: bytes, graduation_hashes: int, 
                target_spacing=target_spacing, lwma_window=lwma_window,
                ftl=ftl or default_ftl(target_spacing, lwma_window), tail_reward=tail,
                tail_halving_interval=interval, creator_script=creator_script, creator_fee_bps=creator_fee_bps,
-               test=test, btc_regtest=btc_regtest, qwen_regtest=btc_regtest if qwen_regtest is None else qwen_regtest)
+               test=test, btc_regtest=btc_regtest, qwen_regtest=btc_regtest if qwen_regtest is None else qwen_regtest,
+               aux_parent=aux_parent)
     if metadata is not None:  # a meta.Meta: commit to it before the id is used for anything
         from .meta import attach
         attach(d, metadata)

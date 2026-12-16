@@ -125,6 +125,13 @@ public:
     return parentBlock.GetHash ();
   }
 
+  /** The parent block header, for checking its work as Qwencoin work as well as its hash. */
+  inline const CPureBlockHeader&
+  getParentBlock () const
+  {
+    return parentBlock;
+  }
+
   /**
    * Calculate the expected index in the merkle tree.  This is also used
    * for the test-suite.

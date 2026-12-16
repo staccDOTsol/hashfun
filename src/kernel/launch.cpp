@@ -412,6 +412,7 @@ std::vector<unsigned char> LaunchCanonicalBytes(const LaunchDescriptor& d)
     if (std::any_of(d.meta.begin(), d.meta.end(), [](unsigned char c) { return c != 0; })) {
         v.insert(v.end(), d.meta.begin(), d.meta.end());
     }
+    if (d.version >= 4) PutU8(v, static_cast<uint8_t>(d.aux_parent));
     return v;
 }
 
@@ -451,7 +452,7 @@ std::optional<LaunchDescriptor> ParseLaunchDescriptor(const std::string& json, s
         error = "version: 2 is the earlier rule set with one curve, quoted in BTC only. This launch file must be created again (hashfun launch new)";
         return std::nullopt;
     }
-    if (d.version != LAUNCH_DESCRIPTOR_VERSION) {
+    if (d.version < LAUNCH_DESCRIPTOR_VERSION_MIN || d.version > LAUNCH_DESCRIPTOR_VERSION) {
         error = "unsupported descriptor version";
         return std::nullopt;
     }
@@ -542,6 +543,28 @@ std::optional<LaunchDescriptor> ParseLaunchDescriptor(const std::string& json, s
     if (!GetUInt(o, "qwen_confs", d.qwen_confs, error, 1008)) return std::nullopt;
     if (!GetHexBytes(o, "creator_qwen_script", d.creator_qwen_script, error, 1, 80)) return std::nullopt;
     if (!GetBool(o, "qwen_regtest", d.qwen_regtest, error)) return std::nullopt;
+    {
+        const UniValue& ap = o.find_value("aux_parent");
+        if (!ap.isNull()) {
+            if (!ap.isStr()) {
+                error = "aux_parent: expected string";
+                return std::nullopt;
+            }
+            const std::string& s = ap.get_str();
+            if (s == "bitcoin") {
+                d.aux_parent = AuxParent::BITCOIN;
+            } else if (s == "qwencoin") {
+                d.aux_parent = AuxParent::QWENCOIN;
+            } else {
+                error = "aux_parent: expected \"bitcoin\" or \"qwencoin\"";
+                return std::nullopt;
+            }
+        }
+        if (d.version < 4 && d.aux_parent != AuxParent::BITCOIN) {
+            error = "aux_parent: qwencoin requires descriptor version 4";
+            return std::nullopt;
+        }
+    }
     {
         std::vector<unsigned char> meta;
         if (!GetHexBytes(o, "meta", meta, error, 32, 32)) return std::nullopt;
@@ -678,6 +701,17 @@ std::optional<LaunchDescriptor> ParseLaunchDescriptor(const std::string& json, s
             error = "pow_limit_bits: invalid compact target";
             return std::nullopt;
         }
+        if (d.aux_parent == AuxParent::QWENCOIN) {
+            // Qwencoin's work is a pass through the model weights, hundreds of times dearer than a
+            // SHA-256d hash: a Bitcoin-style floor would make a block unreachable. The launch may
+            // not be harder than Qwencoin's own limit (0x2000ffff, about 256 passes a block).
+            arith_uint256 qlim;
+            qlim.SetCompact(0x2000ffff);
+            if (lim < qlim) {
+                error = "pow_limit_bits: for aux_parent qwencoin, difficulty may be no harder than Qwencoin's limit (0x2000ffff)";
+                return std::nullopt;
+            }
+        }
     }
     // Block times are whole seconds and LWMA counts every solvetime as at least 1 s, so with
     // T = 1 no window can ever look faster than the target and difficulty could never rise.
@@ -796,6 +830,7 @@ std::string LaunchDescriptorToJSON(const LaunchDescriptor& d)
     o.pushKV("qwen_confs", static_cast<int64_t>(d.qwen_confs));
     if (!d.creator_qwen_script.empty()) o.pushKV("creator_qwen_script", HexStr(d.creator_qwen_script));
     o.pushKV("qwen_regtest", d.qwen_regtest);
+    if (d.version >= 4) o.pushKV("aux_parent", LaunchAuxParentName(d.aux_parent));
     if (std::any_of(d.meta.begin(), d.meta.end(), [](unsigned char c) { return c != 0; })) o.pushKV("meta", HexStr(d.meta));
     o.pushKV("p2p_port", static_cast<int64_t>(LaunchP2PPort(d)));
     o.pushKV("rpc_port", static_cast<int64_t>(LaunchRPCPort(d)));
@@ -817,7 +852,22 @@ int32_t LaunchChainId(const LaunchDescriptor& d)
 {
     const auto h = TaggedDerive("hashfun-chainid", d.id);
     const uint32_t v = h[0] | (static_cast<uint32_t>(h[1]) << 8);
-    int32_t cid = static_cast<int32_t>(v % 0x1FFE) + 1; // 1..0x1FFE: below any BIP9-style parent version
+    int32_t cid;
+    if (d.version >= 4 && d.aux_parent == AuxParent::QWENCOIN) {
+        // Qwencoin-parent launches may use the rest of the positive signed nVersion encoding:
+        // [1, 0x1FFF] and [0x4000, 0x7FFF], skipping [0x2000, 0x3FFF] because a BIP9 or
+        // version-rolled Qwencoin parent can have any chain id there (its usual version
+        // 0x20000000 has chain id 0x2000, and strict chain-id checks refuse a parent with the
+        // child's chain id). 0x7FFF is the maximum: 0x8000 would set the sign bit. Version 3 and
+        // version 4 aux_parent bitcoin keep the old [1, 0x1FFE] mapping bit for bit.
+        constexpr uint32_t LOW_COUNT = LAUNCH_CHAIN_ID_QWEN_LOW_MAX; // 1..0x1FFF
+        constexpr uint32_t HIGH_COUNT = LAUNCH_CHAIN_ID_MAX - LAUNCH_CHAIN_ID_QWEN_HIGH_MIN + 1; // 0x4000..0x7FFF
+        const uint32_t idx = v % (LOW_COUNT + HIGH_COUNT);
+        cid = idx < LOW_COUNT ? static_cast<int32_t>(idx + 1)
+                              : static_cast<int32_t>(LAUNCH_CHAIN_ID_QWEN_HIGH_MIN + (idx - LOW_COUNT));
+    } else {
+        cid = static_cast<int32_t>(v % 0x1FFE) + 1; // 1..0x1FFE: below any BIP9-style parent version
+    }
     // Avoid chain IDs already used by live merge-mined chains (Namecoin, Dogecoin, Syscoin).
     if (cid == 1 || cid == 98 || cid == 4096) ++cid;
     return cid;

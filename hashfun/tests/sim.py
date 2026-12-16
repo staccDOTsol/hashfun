@@ -196,10 +196,11 @@ class SimChain:
             if blk.bits != self.next_bits(blk.time):
                 return "bad-diffbits"
             target = bits_to_target(blk.bits)
+            qwen_parent = bool(self.launch and getattr(self.launch, "aux_parent", "bitcoin") == "qwencoin")
             if blk.auxpow:
                 if not self.launch:
                     return "auxpow-on-btc"
-                if not self.graduated():
+                if not self.graduated() and not qwen_parent:
                     return "auxpow-before-graduation"
                 if not blk.version & 0x100:
                     return "auxpow-flag"
@@ -210,13 +211,15 @@ class SimChain:
                 if int.from_bytes(sha256d(parent_hdr), "little") > target:
                     return "high-hash (aux)"
             else:
+                if self.launch and qwen_parent and self.graduated():
+                    return "auxpow-required-after-graduation"
                 if blk.version & 0x100:
                     return "auxpow-flag"
                 if int.from_bytes(blk.hash, "little") > target:
                     return "high-hash"
             if self.launch and (blk.version >> 16) != self.launch.chain_id:
                 return "bad-chainid"
-            if blk.version & D.LAUNCH_VERSION_QWEN and (not self.launch or self.graduated() or blk.auxpow):
+            if blk.version & D.LAUNCH_VERSION_QWEN and (not self.launch or self.graduated()):
                 return "bad-curve-version"  # the bit only where there is a curve to be on
             if blk.time <= self.mtp():
                 return "time-too-old"
@@ -546,12 +549,15 @@ def r_getlaunchinfo(c):
                       "tail_reward": d.tail_reward, "tail_halving_interval": d.tail_halving_interval},
             "creator": {"script": d.creator_script.hex(), "fee_bps": d.creator_fee_bps},
             "next": {"bits": f"{nb:08x}", "work": _hex_be(work_from_bits(nb)), "subsidy": ns,
-                     "creator_fee": d.creator_fee(ns), "auxpow_allowed": grad, "curve": c.mine_curve},
+                     "creator_fee": d.creator_fee(ns),
+                     "auxpow_allowed": grad or getattr(d, "aux_parent", "bitcoin") == "qwencoin",
+                     "curve": c.mine_curve},
             "descriptor": d.to_json()}
 
 
 def r_createauxblock(c, address):
-    if not c.graduated():
+    qwen_parent = bool(c.launch and getattr(c.launch, "aux_parent", "bitcoin") == "qwencoin")
+    if not c.graduated() and not qwen_parent:
         err(-1, "merge-mining is not available before the launch graduates")
     b = c.build_block(address_to_script(address, c.hrp), aux=True)
     c.aux_blocks[b.hash] = b

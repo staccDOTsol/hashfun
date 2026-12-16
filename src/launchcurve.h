@@ -76,6 +76,18 @@ CAmount LaunchSubsidy(const CBlockIndex* pindexPrev, uint32_t nBits, int32_t nVe
 bool LaunchCurveVersionOk(int32_t nVersion, const CBlockIndex* pindexPrev, const Consensus::Params& params);
 /** Mandatory creator output amount for a given subsidy. */
 CAmount LaunchCreatorFee(CAmount subsidy, const Consensus::Params& params);
+/** Whether a merge-mined block is allowed before the launch graduates: only on Qwencoin-parent
+ *  launches (descriptor version 4, aux_parent qwencoin), so one Qwencoin proof of work can secure
+ *  every per-human fork from its first block without a standalone bootstrap. Bitcoin-parent and
+ *  version 3 launches still refuse auxpow before graduation (auxpow-before-graduation), keeping
+ *  their presale issuance out of merge-mining pools. */
+bool LaunchAuxpowBeforeGraduationAllowed(const Consensus::Params& params);
+/** Whether a block on a Qwencoin-parent launch must be merge-mined: after graduation every
+ *  block of aux_parent qwencoin must carry auxpow (standalone SHA256d blocks would be far
+ *  cheaper than a Qwencoin pass at the same target). Always false on version 3 launches.
+ *  Pre-graduation blocks may be standalone or merge-mined; this requirement starts only after
+ *  graduation and so does not conflict with allowing merge-mining earlier. */
+bool LaunchAuxpowRequired(bool is_auxpow, const CBlockIndex* pindexPrev, const Consensus::Params& params);
 /** First height whose block crossed graduation, or -1. O(log n). */
 int LaunchGraduationHeight(const CBlockIndex* tip, const Consensus::Params& params);
 /** The curve whose last block graduated the chain, if it has graduated as of tip. */

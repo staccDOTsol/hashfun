@@ -39,7 +39,7 @@ class MetaTest(unittest.TestCase):
         with_meta = self.launch(metadata=m)
         self.assertNotEqual(plain.id, with_meta.id)
         self.assertEqual(with_meta.meta, m.hash())
-        self.assertEqual(with_meta.canonical_bytes(), plain.canonical_bytes() + m.hash())
+        self.assertEqual(with_meta.canonical_bytes(), plain.canonical_bytes()[:-1] + m.hash() + b"\x00")
         self.assertEqual(self.launch(metadata=M.Meta()).id, plain.id)  # nothing to commit to
         # another picture, another launch id (so another genesis block and another chain)
         self.assertNotEqual(self.launch(metadata=M.from_image(png(rgb=b"\xc7\xf2\x3e"), description="the rig cat")).id, with_meta.id)

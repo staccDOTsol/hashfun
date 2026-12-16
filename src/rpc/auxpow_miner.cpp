@@ -43,11 +43,12 @@ void auxMiningCheck(const node::NodeContext& node)
     throw JSONRPCError (RPC_CLIENT_IN_INITIAL_DOWNLOAD,
                         "hashfun node is downloading blocks...");
 
-  /* hashfun: merge-mining opens at graduation.  */
+  /* hashfun: merge-mining opens at graduation on Bitcoin-parent launches; Qwencoin-parent
+     forks may be merge-mined from their first block. */
   {
     LOCK (cs_main);
     const auto& consensus = Params ().GetConsensus ();
-    if (consensus.launch_enabled
+    if (consensus.launch_enabled && !LaunchAuxpowBeforeGraduationAllowed (consensus)
         && !LaunchGraduatedAt (chainman.ActiveChain ().Tip (), consensus))
       throw JSONRPCError (RPC_MISC_ERROR,
                           "merge-mining is not available before the launch graduates");

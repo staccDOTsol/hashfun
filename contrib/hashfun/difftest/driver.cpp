@@ -95,6 +95,9 @@ UniValue Desc(const UniValue& req)
         r.pushKV("params_magic", HexStr(p->MessageStart()));
         r.pushKV("params_port", p->GetDefaultPort());
         r.pushKV("hrp", p->Bech32HRP());
+        r.pushKV("aux_parent", LaunchAuxParentName(d->aux_parent));
+        r.pushKV("params_aux_qwencoin", c.launch_aux_qwencoin);
+        r.pushKV("auxpow_before_graduation", LaunchAuxpowBeforeGraduationAllowed(c));
     } catch (const std::exception& e) {
         r.pushKV("params_error", e.what());
     }
@@ -246,6 +249,7 @@ UniValue AuxPow(const UniValue& req)
     } catch (const std::exception& e) {
         stage = "deserialize";
     }
+    int budget = req.exists("budget") ? req["budget"].getInt<int>() : -1;
     if (stage == "ok") {
         if (!h.IsLegacy() && c.fStrictChainId && h.GetChainId() != c.nAuxpowChainId) {
             stage = "chain-id";
@@ -257,15 +261,27 @@ UniValue AuxPow(const UniValue& req)
             }
         } else if (!h.IsAuxpow()) {
             stage = "auxpow-flag";
+        } else if (!h.auxpow->check(h.GetHash(), h.GetChainId(), c)) {
+            // Cheap structural check before any expensive Qwencoin work pass.
+            stage = "auxpow-check";
+        } else if (c.launch_enabled && c.launch_aux_qwencoin) {
+            if (!launchyield::QworkLoaded()) {
+                stage = "parent-pow";
+            } else {
+                bool over_budget = false;
+                if (!launchyield::CheckQwenAuxParentWork(h.auxpow->getParentBlock(), h.nBits, c.powLimit,
+                                                         budget < 0 ? nullptr : &budget, &over_budget)) {
+                    stage = over_budget ? "budget" : "parent-pow";
+                }
+            }
         } else if (!CheckProofOfWork(h.auxpow->getParentBlockHash(), h.nBits, c)) {
             stage = "parent-pow";
-        } else if (!h.auxpow->check(h.GetHash(), h.GetChainId(), c)) {
-            stage = "auxpow-check";
         }
         r.pushKV("hash", h.GetHash().GetHex());
     }
     r.pushKV("valid", stage == "ok");
     r.pushKV("stage", stage);
+    if (req.exists("budget")) r.pushKV("budget", budget);
     return r;
 }
 
@@ -587,6 +603,13 @@ UniValue SelfTest(const UniValue& req)
 }
 } // namespace
 
+uint256 FlipWork(const CPureBlockHeader& h)
+{
+    CPureBlockHeader flipped = h;
+    flipped.nNonce ^= 0xffffffffu;
+    return flipped.GetHash();
+}
+
 int main(int argc, char** argv)
 {
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
@@ -616,9 +639,13 @@ int main(int argc, char** argv)
             // other rules (the limit, the retarget, the period-edge timestamps, the budget) can be
             // compared on made-up chains with no table.
             struct StandIn {
-                explicit StandIn(bool on) { if (on) launchyield::SetQwenWorkForTests(+[](const CPureBlockHeader& h) { return h.GetHash(); }); }
+                explicit StandIn(const std::string& mode)
+                {
+                    if (mode == "hash") launchyield::SetQwenWorkForTests(+[](const CPureBlockHeader& h) { return h.GetHash(); });
+                    else if (mode == "flip") launchyield::SetQwenWorkForTests(&FlipWork);
+                }
                 ~StandIn() { launchyield::SetQwenWorkForTests(nullptr); }
-            } stand_in{req.exists("work") && req["work"].get_str() == "hash"};
+            } stand_in{req.exists("work") ? req["work"].get_str() : std::string{}};
             out = op == "desc" ? Desc(req) : op == "chain" ? Chain(req) : op == "tail" ? Tail(req) :
                   op == "auxpow" ? AuxPow(req) : op == "yield" ? Yield(req) : op == "regouts" ? RegOuts(req) :
                   op == "proof" ? Proof(req) : op == "btc" ? Btc(req) : op == "qwork" ? Qwork(req) :

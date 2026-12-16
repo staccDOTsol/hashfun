@@ -320,7 +320,7 @@ class Descriptor(unittest.TestCase):
         d2 = D.parse(d.dumps())
         self.assertEqual(d2.id, d.id)
         self.assertEqual(d2.genesis_hash, d.genesis_hash)
-        self.assertTrue(1 <= d.chain_id <= 0x1FFF and d.chain_id not in (1, 98, 4096))
+        self.assertTrue(1 <= d.chain_id <= D.CHAIN_ID_BITCOIN_MAX and d.chain_id not in (1, 98, 4096))
         self.assertTrue(all(b & 0x80 for b in d.magic))
         self.assertTrue(20002 <= d.p2p <= 31998 and d.p2p % 4 == 2 and d.rpc == d.p2p - 1)  # and p2p + 1 is the node's Tor listener
 
@@ -353,8 +353,9 @@ class Descriptor(unittest.TestCase):
         # pump.fun: price at graduation / price at start = (T0/(T0-G))^2 ~ 14.7
         self.assertAlmostEqual(d.hashes_per_coin(d.graduation_work) / d.hashes_per_coin(0), 14.7, delta=0.1)
         # a production launch: 5 s blocks, a 90-block window, and the ftl that follows from the two
-        self.assertEqual((d.version, d.target_spacing, d.lwma_window, d.ftl, d.test, d.btc_regtest, d.qwen_regtest),
-                         (3, 5, 90, 22, False, False, False))
+        self.assertEqual((d.version, d.target_spacing, d.lwma_window, d.ftl, d.test, d.btc_regtest, d.qwen_regtest,
+                          d.aux_parent),
+                         (4, 5, 90, 22, False, False, False, "bitcoin"))
         self.assertEqual(d.btc_anchor_period_time, 1231006505)  # the anchor opens its period: Bitcoin's first block time
         self.assertEqual((d.qwen_anchor_height, d.qwen_anchor_header, d.qwen_anchor_period_time), (0, qh[0], qstarts[0]))
         # each leg owes its total over a whole curve, in its own coin, to within the rate's rounding
@@ -366,20 +367,33 @@ class Descriptor(unittest.TestCase):
         # 1000 QWEN owed: 25 Qwencoin confirmations (see qwen_confs_for), and a day to pay and prove
         self.assertEqual((d.qwen_confs, d.btc_confs, d.settle_deadline), (25, 1, 86400 // 5))
 
-    # ---- the rules that came with descriptor versions 2 and 3. test_diff_cpp runs the same cases, and
+    # ---- the rules that came with descriptor versions 2, 3 and 4. test_diff_cpp runs the same cases, and
     # many more, against the node's own parser; these run everywhere, with no node built.
-    def test_version_3_and_what_becomes_of_1_and_2(self):
+    def test_versions_3_and_4_and_what_becomes_of_1_and_2(self):
         import json
         d = test_launch()
-        self.assertEqual((d.version, D.VERSION), (3, 3))
-        self.assertEqual(d.canonical_bytes()[:18], b"hashfun-launch\x03\x00\x00\x00")
+        self.assertEqual((d.version, D.VERSION, d.aux_parent), (4, 4, "bitcoin"))
+        self.assertEqual(d.canonical_bytes()[:18], b"hashfun-launch\x04\x00\x00\x00")
         j = d.to_json()
-        self.assertEqual(j["version"], 3)
+        self.assertEqual((j["version"], j["aux_parent"]), (4, "bitcoin"))
         self.assertEqual(D.parse(json.dumps({k: v for k, v in j.items() if k != "version"})).id, d.id)
+        # A version 3 file keeps its old launch id bit for bit, and hashes without aux_parent.
+        v3 = test_launch(version=3)
+        v3_json = v3.to_json()
+        self.assertNotIn("aux_parent", v3_json)
+        self.assertEqual(v3.id_hex, "8cd6965c486cf9150912bdb208bb6eece1a357bc35b053f13fa57a7a695a0a1b")
+        self.assertEqual(D.parse(json.dumps(v3_json)).id, v3.id)
+        self.assertEqual(v3.canonical_bytes(), D.parse(json.dumps(v3_json)).canonical_bytes())
+        with self.assertRaisesRegex(D.DescriptorError, "aux_parent: qwencoin requires descriptor version 4"):
+            D.parse(json.dumps(dict(v3_json, aux_parent="qwencoin")))
+        # aux_parent is hashed into version 4 and changes the launch id.
+        self.assertNotEqual(test_launch(aux_parent="qwencoin", pow_limit_bits=0x2000FFFF).id, d.id)
+        with self.assertRaisesRegex(D.DescriptorError, "pow_limit_bits: for aux_parent qwencoin"):
+            test_launch(aux_parent="qwencoin", pow_limit_bits=0x1D00FFFF)
         for v, why in ((1, "version: 1 is the earlier, pre-release rule set. This launch file must be created again"),
                        (2, "version: 2 is the earlier rule set with one curve, quoted in BTC only. This launch file must be "
                            "created again"),
-                       (0, "unsupported descriptor version"), (4, "unsupported descriptor version")):
+                       (0, "unsupported descriptor version"), (5, "unsupported descriptor version")):
             with self.assertRaisesRegex(D.DescriptorError, why):
                 D.parse(json.dumps(dict(j, version=v)))
             with self.assertRaisesRegex(D.DescriptorError, why):
@@ -388,15 +402,52 @@ class Descriptor(unittest.TestCase):
         old.version = 2  # the version is hashed into the id: the same launch under the old rules was another chain
         self.assertNotEqual(old.id, d.id)
 
+    def test_chain_id_ranges(self):
+        """Version 3 and aux_parent bitcoin keep [1, 0x1FFE] bit for bit; version 4 aux_parent
+        qwencoin uses [1, 0x1FFF] and [0x4000, 0x7FFF] (skipping the parent chain-id range
+        0x2000..0x3FFF) and fits the signed 32-bit nVersion encoding with the low flag bits."""
+        def old_chain_id(d):
+            h = sha256(b"hashfun-chainid" + d.id)
+            cid = (h[0] | (h[1] << 8)) % 0x1FFE + 1
+            if cid in (1, 98, 4096):
+                cid += 1
+            return cid
+        low = high = 0
+        saw_wider = False
+        for i in range(90):
+            db = test_launch(version=4, aux_parent="bitcoin", name=f"Bitcoin parent {i}")
+            self.assertEqual(db.chain_id, old_chain_id(db))
+            self.assertTrue(1 <= db.chain_id <= D.CHAIN_ID_BITCOIN_MAX)
+            d3 = test_launch(version=3, name=f"Version three {i}")
+            self.assertEqual(d3.chain_id, old_chain_id(d3))
+            self.assertTrue(1 <= d3.chain_id <= D.CHAIN_ID_BITCOIN_MAX)
+            dq = test_launch(version=4, aux_parent="qwencoin", pow_limit_bits=0x2000FFFF, name=f"Qwencoin parent {i}")
+            cid = dq.chain_id
+            self.assertEqual(D.chain_id_allowed(cid), True)
+            self.assertTrue(1 <= cid <= D.CHAIN_ID_QWEN_LOW_MAX or D.CHAIN_ID_QWEN_HIGH_MIN <= cid <= D.CHAIN_ID_MAX, cid)
+            self.assertNotIn(cid, D.CHAIN_ID_RESERVED)
+            self.assertFalse(D.CHAIN_ID_PARENT_MIN <= cid <= D.CHAIN_ID_PARENT_MAX)
+            low += cid <= D.CHAIN_ID_QWEN_LOW_MAX
+            high += cid >= D.CHAIN_ID_QWEN_HIGH_MIN
+            saw_wider |= cid > D.CHAIN_ID_BITCOIN_MAX
+            # base version 4, auxpow flag bit 8 and curve bit 9 stay below the chain-id field
+            version = 4 | (cid << 16) | 0x100 | 0x200
+            self.assertEqual(version // 65536, cid)
+            self.assertEqual(version & 0xFF, 4)
+            self.assertTrue(0 < version < 2**31)
+        self.assertGreater(low, 0)
+        self.assertGreater(high, 0)
+        self.assertTrue(saw_wider)
+
     def test_the_qwen_leg_is_part_of_the_launch_id(self):
         """Every QWEN field is hashed into the id, after btc_regtest and before the metadata hash."""
         d = test_launch()
         canon = d.canonical_bytes()
         tail = (struct.pack("<I", 0) + D.REGTEST_GENESIS_HEADER + struct.pack("<I", 0) + struct.pack("<q", 7000) +
                 struct.pack("<I", 0) + struct.pack("<q", 10_000) + struct.pack("<I", 6) + b"\x16" + D.TEST_QWEN_SCRIPT + b"\x01")
-        self.assertTrue(canon.endswith(b"\x16" + D.TEST_BTC_SCRIPT + b"\x01" + tail))
+        self.assertTrue(canon.endswith(b"\x16" + D.TEST_BTC_SCRIPT + b"\x01" + tail + b"\x00"))
         with_meta = test_launch(meta=b"\x07" * 32)
-        self.assertEqual(with_meta.canonical_bytes(), canon + b"\x07" * 32)
+        self.assertEqual(with_meta.canonical_bytes(), canon[:-1] + b"\x07" * 32 + b"\x00")
         ids = {d.id}
         for change in (dict(qwen_anchor_height=5), dict(qwen_anchor_header=D.REGTEST_GENESIS_HEADER[:79] + b"\x01"),
                        dict(qwen_anchor_period_time=9), dict(qwen_num=7001), dict(qwen_shift=1), dict(qwen_min_payment=546),
@@ -421,9 +472,9 @@ class Descriptor(unittest.TestCase):
                    "qwen_anchor_header": qgenesis.hex(), "qwen_anchor_period_time": header_time(qgenesis),
                    "creator_qwen_script": "0014" + "33" * 20, "settle_deadline": 1440}
         d = D.parse(json.dumps(minimal))
-        self.assertEqual((d.version, d.hrp, d.target_spacing, d.lwma_window, d.ftl, d.pow_limit_bits, d.test, d.btc_regtest,
-                          d.btc_anchor_height, d.sats_min_payment, d.btc_confs),
-                         (3, "min", 5, 90, 22, 0x1D00FFFF, False, False, 0, 10_000, 1))
+        self.assertEqual((d.version, d.aux_parent, d.hrp, d.target_spacing, d.lwma_window, d.ftl, d.pow_limit_bits, d.test,
+                          d.btc_regtest, d.btc_anchor_height, d.sats_min_payment, d.btc_confs),
+                         (4, "bitcoin", "min", 5, 90, 22, 0x1D00FFFF, False, False, 0, 10_000, 1))
         # The deadline is one of the few on a real chain: its own default, 720 blocks, is an hour at the
         # default block time, and the six Qwencoin confirmations asked for by default take an hour themselves.
         hour = {k: v for k, v in minimal.items() if k != "settle_deadline"}
@@ -434,7 +485,7 @@ class Descriptor(unittest.TestCase):
         self.assertEqual((d.qwen_regtest, d.qwen_anchor_height, d.qwen_shift, d.qwen_min_payment, d.qwen_confs),
                          (False, 0, 0, 10_000, 6))
         for same in (dict(minimal, target_spacing=5, lwma_window=90, ftl=22), dict(minimal, ftl=None),
-                     dict(minimal, target_spacing=None, lwma_window=None, version=3),
+                     dict(minimal, aux_parent="bitcoin"), dict(minimal, aux_parent=None),
                      dict(minimal, qwen_confs=6, qwen_min_payment=10_000, qwen_shift=0, qwen_anchor_height=0, qwen_regtest=False),
                      dict(minimal, qwen_confs=None, qwen_regtest=None)):
             self.assertEqual(D.parse(json.dumps(same)).id, d.id)
@@ -1113,7 +1164,7 @@ class LaunchTool(unittest.TestCase):
         d = D.load(self.out)
         self.assertEqual((d.btc_anchor_height, d.btc_anchor_header, d.btc_anchor_period_time, d.btc_regtest, d.test),
                          (2016, self.hdrs[2016], header_time(self.hdrs[2016]), False, False))
-        self.assertEqual((d.version, d.ftl), (3, D.default_ftl(5, 90)))
+        self.assertEqual((d.version, d.aux_parent, d.ftl), (4, "bitcoin", D.default_ftl(5, 90)))
         self.assertTrue(d.genesis_valid())
         self.assertIn("Add --btc-rpc URL to check it against a Bitcoin node", err)  # taken as given, and said so
         self.assertIn("Add --qwen-rpc URL to check it against a Qwencoin node", err)
@@ -1415,6 +1466,13 @@ class AuxPow(unittest.TestCase):
             self.assertTrue(check_auxpow(h, cid, serialize_auxpow(cb, br, cbr, idx, hdr))[0])
         everyone = AuxTree({cid: sha256d(cid.to_bytes(2, "little")) for cid in range(1, 0x2000)})
         self.assertEqual(everyone.height, 13)
+        # The widened version 4 Qwencoin-parent ids stay below 2^15: 1 and 0x4001 collide at
+        # h=14 and separate at h=15, still well within the branch limit (30).
+        pair = AuxTree({1: sha256d(b"low"), 0x4001: sha256d(b"high")})
+        self.assertEqual(pair.height, 15)
+        widened = AuxTree({cid: sha256d(cid.to_bytes(2, "little"))
+                           for cid in (1, 2, 0x1FFF, 0x4000, 0x4001, 0x7FFF)})
+        self.assertLessEqual(widened.height, 15)
 
     def test_rejections(self):
         leaves = {700: sha256d(b"a"), 900: sha256d(b"b")}

@@ -285,6 +285,9 @@ def field_mutations(base, sats, qwen):
         {"creator_script": "00" * 101}, {"creator_script": "00" * 100}, {"creator_script": ""},
         {"creator_script": "abc"}, {"creator_script": "zz"}, {"creator_fee_bps": 1000},
         {"creator_fee_bps": 1001}, {"version": 2}, {"version": 3}, {"version": 0},
+        {"aux_parent": "bitcoin"}, {"aux_parent": "qwencoin"}, {"aux_parent": "ethereum"}, {"aux_parent": ""},
+        {"aux_parent": 5}, {"aux_parent": None}, {"aux_parent": DELETE}, {"aux_parent": "Bitcoin"},
+        {"version": 3, "aux_parent": "qwencoin"}, {"version": 3, "aux_parent": "bitcoin"},
         {"genesis_time": -1}, {"genesis_time": 2**32}, {"genesis_time": 2**32 - 1}, {"genesis_nonce": 2**32},
         {"genesis_time": "1700000000"}, {"genesis_time": 1.5}, {"genesis_time": True},
         {"test": "yes"}, {"test": 1}, {"test": False},
@@ -328,9 +331,10 @@ def field_mutations(base, sats, qwen):
         *[{"tail_reward": r, "tail_halving_interval": v} for r in (0, 1) for v in (2**31 - 1, 2**31, 2**32 - 1, 2**32)],
         *[{"btc_anchor_height": v} for v in (2015, 2016, 2**31 - 128, 2**31 - 1, 2**31, 2**32 - 1)],
         # ---- the version
-        {"version": 1}, {"version": 3}, {"version": 4}, {"version": 2**32 - 1}, {"version": 2**32}, {"version": "2"},
-        {"version": "3"}, {"version": "0x2"}, {"version": "0x3"}, {"version": -2}, {"version": -3}, {"version": 2.0},
-        {"version": 3.0}, {"version": True}, {"version": [2]}, {"version": [3]},
+        {"version": 1}, {"version": 3}, {"version": 4}, {"version": 5}, {"version": 2**32 - 1}, {"version": 2**32},
+        {"version": "2"}, {"version": "3"}, {"version": "4"}, {"version": "0x2"}, {"version": "0x3"}, {"version": "0x4"},
+        {"version": -2}, {"version": -3}, {"version": 2.0}, {"version": 3.0}, {"version": 4.0}, {"version": True},
+        {"version": [2]}, {"version": [3]}, {"version": [4]},
         # ---- the QWEN leg, key for key what the sats leg has
         {"qwen_anchor_height": 5}, {"qwen_anchor_period_time": 5}, {"qwen_anchor_height": 5, "qwen_anchor_header": "00" * 80},
         {"qwen_anchor_height": 5, "qwen_anchor_header": "cd" * 80}, {"qwen_anchor_header": "CD" * 80},
@@ -474,8 +478,10 @@ class DiffCpp(unittest.TestCase):
                 self.assertEqual(int(r["graduation_work"], 16), d.graduation_work)
                 self.assertEqual(int(r["genesis_work"], 16), d.genesis_work)
                 self.assertEqual(int(r["pow_limit_bits"], 16), target_to_bits(bits_to_target(d.pow_limit_bits)))
-                self.assertEqual((r["params_chain_id"], r["params_magic"], r["params_port"], r["hrp"]),
-                                 (d.chain_id, d.magic.hex(), d.p2p, d.hrp))
+                self.assertEqual((r["params_chain_id"], r["params_magic"], r["params_port"], r["hrp"],
+                                  r["aux_parent"], r["params_aux_qwencoin"], r["auxpow_before_graduation"]),
+                                 (d.chain_id, d.magic.hex(), d.p2p, d.hrp, d.aux_parent,
+                                  d.aux_parent == "qwencoin", d.version >= 4 and d.aux_parent == "qwencoin"))
 
     def test_unground_genesis_refused(self):
         rng = random.Random(SEED + 1)
@@ -706,7 +712,8 @@ class DiffCpp(unittest.TestCase):
         self.assertEqual((header_time(q0), header_time(q2016)), (qs0, qstarts[2016]))
         base = production_launch().to_json()
         self.assertEqual((base["target_spacing"], base["lwma_window"], base["ftl"], base["test"], base["btc_regtest"],
-                          base["qwen_regtest"], base["version"]), (60, 45, 135, False, False, False, 3))
+                          base["qwen_regtest"], base["version"], base["aux_parent"]),
+                         (60, 45, 135, False, False, False, 4, "bitcoin"))
         G = base["graduation_tokens"]
         SUPPLY = ("2 * graduation_tokens + total tail emission exceeds MAX_MONEY (each of the two curves can mint "
                   "graduation_tokens)")
@@ -775,15 +782,29 @@ class DiffCpp(unittest.TestCase):
             ({"btc_anchor_height": 2**32}, "btc_anchor_height: out of range"),
             ({"btc_regtest": True, "btc_anchor_height": 2**31 - 1}, True),
             ({"btc_regtest": True, "btc_anchor_height": 2**31}, "btc_anchor_height: out of range"),
-            # ---- version: 3, and 1 and 2 are each told what happened to them
-            ({"version": 3}, True), ({"version": "3"}, True), ({"version": "0x3"}, True), ({"version": DELETE}, True),
-            ({"version": None}, True),
+            # ---- versions: 3 and 4, and 1 and 2 are each told what happened to them
+            ({"version": 3}, True), ({"version": "3"}, True), ({"version": "0x3"}, True),
+            ({"version": 4}, True), ({"version": "4"}, True), ({"version": "0x4"}, True),
+            ({"version": DELETE}, True), ({"version": None}, True),
             ({"version": 1}, V1), ({"version": "1"}, V1), ({"version": "0x1"}, V1),
             ({"version": 2}, V2), ({"version": "2"}, V2), ({"version": "0x2"}, V2),
             # (a rule set 2 file as it was written: no QWEN leg. What it is told is its version, not what it lacks)
             ({"version": 2, "qwen_num": DELETE, "creator_qwen_script": DELETE, **NO_QANCHOR}, V2),
-            ({"version": 0}, "unsupported descriptor version"), ({"version": 4}, "unsupported descriptor version"),
+            ({"version": 0}, "unsupported descriptor version"), ({"version": 5}, "unsupported descriptor version"),
             ({"version": 2**32 - 1}, "unsupported descriptor version"),
+            # ---- aux_parent (rule set 4)
+            ({"aux_parent": DELETE}, True), ({"aux_parent": None}, True), ({"aux_parent": "bitcoin"}, True),
+            ({"aux_parent": "qwencoin"}, True), ({"aux_parent": "ethereum"}, 'aux_parent: expected "bitcoin" or "qwencoin"'),
+            ({"aux_parent": ""}, 'aux_parent: expected "bitcoin" or "qwencoin"'),
+            ({"aux_parent": "Bitcoin"}, 'aux_parent: expected "bitcoin" or "qwencoin"'),
+            ({"aux_parent": 5}, "aux_parent: expected string"), ({"aux_parent": True}, "aux_parent: expected string"),
+            ({"version": 3, "aux_parent": "bitcoin"}, True),
+            ({"version": 3, "aux_parent": "qwencoin"}, "aux_parent: qwencoin requires descriptor version 4"),
+            ({"version": 4, "aux_parent": "qwencoin"}, True),
+            ({"version": 4, "aux_parent": "qwencoin", "pow_limit_bits": "0x2000ffff"}, True),
+            ({"version": 4, "aux_parent": "qwencoin", "pow_limit_bits": "0x1d00ffff"},
+             "pow_limit_bits: for aux_parent qwencoin"),
+            ({"version": 4, "aux_parent": "qwencoin", "pow_limit_bits": "0x207fffff"}, True),
             ({"version": 2**32}, "version: out of range"), ({"version": -1}, "version: out of range"),
             ({"version": 3.0}, "version: expected integer"), ({"version": True}, "version: expected integer"),
             ({"version": "three"}, "version: not an integer"),
@@ -946,7 +967,8 @@ class DiffCpp(unittest.TestCase):
         # A field left out is the field at its default: the same launch, the same id, in both parsers.
         same = self.launch_id(base, {})
         self.assertEqual(same, production_launch().id_hex)
-        for m in ({"ftl": DELETE}, {"ftl": None}, {"version": DELETE}, {"version": None}, {"version": "3"},
+        for m in ({"ftl": DELETE}, {"ftl": None}, {"version": DELETE}, {"version": None}, {"version": "4"},
+                  {"version": 4}, {"aux_parent": DELETE}, {"aux_parent": None}, {"aux_parent": "bitcoin"},
                   {"btc_anchor_period_time": str(t0)}, {"btc_anchor_height": "0x5dc"}, {"qwen_anchor_height": "0x7d0"},
                   {"qwen_anchor_period_time": str(qs0)}, {"qwen_shift": "2"}, {"qwen_min_payment": DELETE},
                   {"qwen_min_payment": 10_000}, {"qwen_confs": DELETE}, {"qwen_confs": 6}, {"qwen_regtest": DELETE},
@@ -969,7 +991,12 @@ class DiffCpp(unittest.TestCase):
                 ({"btc_anchor_height": DELETE, "btc_anchor_header": hdrs[0].hex(), "btc_anchor_period_time": t0},
                  anchor(0, hdrs[0], t0))):
             self.assertEqual(self.launch_id(base, left_out), self.launch_id(base, written), describe(left_out))
-        # ... and one with another version, or another ftl, is another launch
+        # ... and one with another version, another aux_parent, or another ftl, is another launch.
+        # A version 3 file keeps its old canonical bytes (no aux_parent byte) and its old id.
+        v3 = self.launch_id(base, {"version": 3})
+        self.assertNotEqual(v3, same)
+        self.assertEqual(self.launch_id(base, {"version": 3, "aux_parent": "bitcoin"}), v3)
+        self.assertNotEqual(self.launch_id(base, {"aux_parent": "qwencoin", "pow_limit_bits": "0x2000ffff"}), same)
         self.assertNotEqual(self.launch_id(base, {"ftl": 136}), same)
 
     def test_defaults_alike(self):
@@ -1003,14 +1030,14 @@ class DiffCpp(unittest.TestCase):
         self.assertEqual(self.both(json.dumps(minimal))[:4], (True, "", True, ""))
         d = D.parse(json.dumps(minimal))
         self.assertEqual(
-            (d.version, d.hrp, d.pubkey_prefix, d.script_prefix, d.secret_prefix, d.genesis_nonce, d.pow_limit_bits,
-             d.target_spacing, d.lwma_window, d.ftl, d.tail_reward, d.tail_halving_interval, d.creator_script,
-             d.creator_fee_bps, d.test, d.btc_anchor_height, d.sats_shift, d.sats_min_payment,
+            (d.version, d.aux_parent, d.hrp, d.pubkey_prefix, d.script_prefix, d.secret_prefix, d.genesis_nonce,
+             d.pow_limit_bits, d.target_spacing, d.lwma_window, d.ftl, d.tail_reward, d.tail_halving_interval,
+             d.creator_script, d.creator_fee_bps, d.test, d.btc_anchor_height, d.sats_shift, d.sats_min_payment,
              d.btc_confs, d.btc_regtest, d.qwen_anchor_height, d.qwen_shift, d.qwen_min_payment, d.qwen_confs,
              d.qwen_regtest, d.meta, d.p2p_port, d.rpc_port, d.seeds),
-            (3, "min", 40, 100, 168, 0, 0x1D00FFFF, 5, 90, 22, 0, 0, b"", 0, False, 0, 0, 10_000, 1, False,
+            (4, "bitcoin", "min", 40, 100, 168, 0, 0x1D00FFFF, 5, 90, 22, 0, 0, b"", 0, False, 0, 0, 10_000, 1, False,
              0, 0, 10_000, 6, False, bytes(32), 0, 0, []))
-        written = dict(minimal, version=3, hrp="min", pubkey_prefix=40, script_prefix=100, secret_prefix=168, genesis_nonce=0,
+        written = dict(minimal, version=4, aux_parent="bitcoin", hrp="min", pubkey_prefix=40, script_prefix=100, secret_prefix=168, genesis_nonce=0,
                        pow_limit_bits="0x1d00ffff", target_spacing=5, lwma_window=90, ftl=22, tail_reward=0,
                        tail_halving_interval=0, creator_script="", creator_fee_bps=0, test=False, btc_anchor_height=0,
                        sats_shift=0, sats_min_payment=10_000, btc_confs=1, btc_regtest=False,
@@ -1425,6 +1452,150 @@ class DiffCpp(unittest.TestCase):
             if m in (None, "early_root_no_magic", "nonce"):
                 continue  # "nonce": a wrong nonce lands on the right slot whenever the tree has one leaf
             self.assertNotIn("ok", stages, m)
+
+    def test_chain_id_ranges(self):
+        """The node and Python derive the same auxpow chain id. Version 3 and version 4
+        aux_parent bitcoin keep the old [1, 0x1FFE] mapping bit for bit; version 4 aux_parent
+        qwencoin uses the widened safe ranges [1, 0x1FFF] and [0x4000, 0x7FFF], never the parent
+        chain-id range 0x2000..0x3FFF or the live reserved IDs, and both sides cover the whole
+        space."""
+        from hashfun.crypto import sha256
+        from hashfun.tests.test_core import test_launch
+
+        def old_chain_id(d):
+            h = sha256(b"hashfun-chainid" + d.id)
+            cid = (h[0] | (h[1] << 8)) % 0x1FFE + 1
+            if cid in (1, 98, 4096):
+                cid += 1
+            return cid
+
+        seen = {"qwen_low": 0, "qwen_high": 0, "wider": 0, "old": 0}
+        for i in range(60):
+            v3 = test_launch(version=3, btc_regtest=True, qwen_regtest=True, name=f"Diff v3 {i}")
+            v4b = test_launch(version=4, aux_parent="bitcoin", btc_regtest=True, qwen_regtest=True, name=f"Diff btc {i}")
+            dq = test_launch(version=4, aux_parent="qwencoin", pow_limit_bits=0x207FFFFF,
+                             btc_regtest=True, qwen_regtest=True, name=f"Diff qwen {i}")
+            for d in (v3, v4b, dq):
+                d.grind_genesis()
+            for d, qwen in ((v3, False), (v4b, False), (dq, True)):
+                r = self.desc(d)
+                self.assertEqual(r["chain_id"], d.chain_id, d.name)
+                self.assertEqual(r["params_chain_id"], d.chain_id, d.name)
+                self.assertEqual(r["auxpow_before_graduation"], qwen, d.name)
+                cid = d.chain_id
+                if not qwen:
+                    self.assertEqual(cid, old_chain_id(d), d.name)
+                    self.assertTrue(1 <= cid <= 0x1FFE, (d.name, cid))
+                    seen["old"] += 1
+                else:
+                    self.assertTrue(D.chain_id_allowed(cid, qwencoin=True), (d.name, cid))
+                    self.assertFalse(0x2000 <= cid <= 0x3FFF, (d.name, cid))
+                    self.assertLessEqual(cid, 0x7FFF)
+                    seen["qwen_low" if cid <= 0x1FFF else "qwen_high"] += 1
+                    if cid > 0x1FFE:
+                        seen["wider"] += 1
+        self.assertGreater(seen["old"], 0)
+        self.assertGreater(seen["qwen_low"], 0)
+        self.assertGreater(seen["qwen_high"], 0)
+        self.assertGreater(seen["wider"], 0)
+        # The rejected qwencoin range values never appear in the derivation: check the full
+        # Python-side image over many ids is in the allowed set and not in the parent range.
+        allowed_qwen = {cid for cid in range(1, 0x8000) if D.chain_id_allowed(cid, qwencoin=True)}
+        self.assertEqual(len(allowed_qwen), 0x5FFF - len(D.CHAIN_ID_RESERVED))
+        self.assertNotIn(0x2000, allowed_qwen)
+        self.assertNotIn(0x3FFF, allowed_qwen)
+        self.assertNotIn(0x4000 - 1, allowed_qwen)  # 0x3FFF
+
+    def test_qwencoin_auxpow_parent(self):
+        """Version 4 aux_parent qwencoin: the AuxPoW parent's work is Qwencoin's work value of its
+        80-byte header, compared with the child's nBits. SHA256d parents are refused there and
+        Qwencoin parents are refused on bitcoin-parent launches; the table is required; cheap
+        structural checks run first; a per-message budget bounds Qwencoin work passes."""
+        from hashfun.auxpow import AuxTree, serialize_auxpow
+        from hashfun.crypto import sha256d
+        from hashfun.ser import (Tx, TxIn, TxOut, header_bytes, merkle_root, merkle_branch_for_first,
+                                 push, push_int, bits_to_target)
+        from hashfun.tests.test_core import test_launch
+
+        # The C++ driver's "flip" stand-in: SHA256d of the header with nNonce ^= 0xffffffff.
+        def flip_work(hdr):
+            n = struct.unpack("<I", hdr[76:80])[0] ^ 0xFFFFFFFF
+            return int.from_bytes(sha256d(hdr[:76] + struct.pack("<I", n)), "little")
+
+        dq = test_launch(version=4, aux_parent="qwencoin", pow_limit_bits=0x2000FFFF)
+        dq.grind_genesis()
+        db = test_launch(version=4, aux_parent="bitcoin", pow_limit_bits=0x2000FFFF)
+        db.grind_genesis()
+        bits = 0x2000FFFF
+        target = bits_to_target(bits)
+        rng = random.Random(SEED + 77)
+
+        def aux_for(d, want_qwen, tag):
+            cid = d.chain_id
+            hdr_version = 5 | (cid << 16) | 0x100
+            aux_hdr = header_bytes(hdr_version, rng.randbytes(32), rng.randbytes(32), 1_800_000_000 + tag, bits, 0)
+            aux_hash = sha256d(aux_hdr)
+            tree = AuxTree({cid: aux_hash})
+            cb = Tx(version=1, vin=[TxIn(b"\0" * 32, 0xFFFFFFFF, push_int(100) + tree.commitment_push(), 0xFFFFFFFF)],
+                    vout=[TxOut(50 * COIN, b"\x51")])
+            branch, idx = tree.branch(cid)
+            root = merkle_root([cb.txid()])
+            base = header_bytes(0x20000000, rng.randbytes(32), root, 1_800_000_100, bits, 0)
+            for n in range(1 << 32):
+                parent = base[:76] + struct.pack("<I", n)
+                qpass = flip_work(parent) <= target
+                spass = int.from_bytes(sha256d(parent), "little") <= target
+                if qpass == want_qwen and spass != want_qwen:
+                    break
+            apow = serialize_auxpow(cb, [], branch, idx, parent)
+            return (aux_hdr + apow).hex(), parent
+
+        q_hex, q_parent = aux_for(dq, True, 1)
+        s_hex, s_parent = aux_for(dq, False, 2)
+        bq_hex, _ = aux_for(db, True, 3)
+        bs_hex, _ = aux_for(db, False, 4)
+        r = self.drv(op="auxpow", json=dq.dumps(), header=q_hex, work="flip")
+        self.assertEqual((r["valid"], r["stage"]), (True, "ok"))
+        r = self.drv(op="auxpow", json=dq.dumps(), header=s_hex, work="flip")
+        self.assertFalse(r["valid"])
+        self.assertEqual(r["stage"], "parent-pow")
+        r = self.drv(op="auxpow", json=db.dumps(), header=bq_hex, work="flip")
+        self.assertFalse(r["valid"])
+        self.assertEqual(r["stage"], "parent-pow")
+        r = self.drv(op="auxpow", json=db.dumps(), header=bs_hex, work="flip")
+        self.assertEqual((r["valid"], r["stage"]), (True, "ok"))
+
+        # Cheap structural checks come before the work pass: a mutated auxpow is not a parent-pow failure.
+        from hashfun.auxpow import parse_auxpow
+        cb, cbb, chb, idx, parent = parse_auxpow(bytes.fromhex(q_hex)[80:])
+        tampered = bytearray(bytes.fromhex(q_hex))
+        tampered[-80 + 36] ^= 1  # change the parent header's merkle root: structural check fails, parse stays intact
+        r = self.drv(op="auxpow", json=dq.dumps(), header=tampered.hex(), work="flip")
+        self.assertFalse(r["valid"])
+        self.assertEqual(r["stage"], "auxpow-check")
+
+        # Per-message work budget.
+        r = self.drv(op="auxpow", json=dq.dumps(), header=q_hex, work="flip", budget=0)
+        self.assertEqual((r["valid"], r["stage"], r["budget"]), (False, "budget", 0))
+        r = self.drv(op="auxpow", json=dq.dumps(), header=q_hex, work="flip", budget=1)
+        self.assertEqual((r["valid"], r["stage"], r["budget"]), (True, "ok", 0))
+
+        # Without the work table (no stand-in), a Qwencoin parent cannot be accepted.
+        bare = Driver(os.environ["HFDIFF"])
+        try:
+            r = bare(op="auxpow", json=dq.dumps(), header=q_hex)
+            self.assertFalse(r["valid"])
+            self.assertEqual(r["stage"], "parent-pow")
+        finally:
+            bare.close()
+
+        # A version 3 launch ignores aux_parent (and has no aux_parent field in its canonical bytes):
+        # its old id is unchanged and its parent work is still SHA256d.
+        v3 = test_launch(version=3, pow_limit_bits=bits)
+        v3.grind_genesis()
+        other_v3 = test_launch(version=3, pow_limit_bits=bits, aux_parent="bitcoin")
+        self.assertEqual(v3.id_hex, other_v3.id_hex)
+        self.assertTrue(v3.id_hex != dq.id_hex)
 
     # ------------------------------------------------------------ sats leg (launchyield.cpp)
     def test_yield_draw(self):

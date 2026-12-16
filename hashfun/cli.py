@@ -11,8 +11,8 @@
   hashfun node rpc TICKER METHOD [ARGS ...]
   hashfun node down [TICKER ...]
   hashfun mine TICKER --payout ADDR start a pool for the launch and (optionally) a CPU miner on it;
-                                    merge-mines every other registered launch that has graduated and
-                                    pays and proves what each block owes: sats on Bitcoin for the BTC
+                                    merge-mines every other registered launch whose next block may be
+                                    merge-mined and pays and proves what each block owes: sats on Bitcoin for the BTC
                                     curve (--btc-rpc), qwen on Qwencoin for the QWEN curve (--qwen-rpc).
                                     --curve btc|qwen says which one to mine
   hashfun qwork fetch|check|path    Qwencoin's work table (528 MB, once per machine): a node of a launch
@@ -190,7 +190,7 @@ def qwork_args(d: D.Launch, what: str, fetch: bool = False) -> List[str]:
     """What a hashfund of this launch needs on its command line for the Qwencoin relay: nothing on a
     regtest Qwencoin, -qwork=<the table> on the real one. fetch: download the table (528 MB, once per
     machine) if it is not there; otherwise stop and say how to get it."""
-    if d.qwen_regtest:
+    if d.qwen_regtest and d.aux_parent != "qwencoin":
         return []
     from . import qwork
     path = qwork.default_path()
@@ -201,9 +201,10 @@ def qwork_args(d: D.Launch, what: str, fetch: bool = False) -> List[str]:
         except RuntimeError as e:
             sys.exit(f"{what}: {e}")
     elif why:
-        sys.exit(f"{what}: its QWEN leg follows the real Qwencoin, and a node needs that chain's work table to check the "
-                 f"Qwencoin headers relayed into the launch: {why}. Get it once with `hashfun qwork fetch` (528 MB), or copy "
-                 "qwork.bin from a Qwencoin node's folder there")
+        why_leg = ("its QWEN leg follows the real Qwencoin" if not d.qwen_regtest
+                   else "its aux_parent qwencoin needs Qwencoin work")
+        sys.exit(f"{what}: {why_leg}, and a node needs that chain's work table to check Qwencoin work: {why}. Get it once "
+                 f"with `hashfun qwork fetch` (528 MB), or copy qwork.bin from a Qwencoin node's folder there")
     return [f"-qwork={path}"]
 
 
@@ -667,8 +668,8 @@ def build_source(reg: Registry, ticker: str, payout: Optional[str], btc_rpc: Opt
                  pay_depth: int = 12, curve: Optional[str] = None, qwen_rpc: Optional[str] = None,
                  qwen_cookie: Optional[str] = None, qwen_wallet: Optional[str] = None, max_pay_qwen: Optional[int] = None):
     """LaunchSource for `ticker`, carrying every other registered, running launch as an aux chain
-    (only graduated ones are merge-mined; the pool re-checks each round) and the Settler that pays
-    and proves what each curve block owes, on Bitcoin and on Qwencoin.
+    (only those whose next block may be merge-mined are carried; the pool re-checks each round)
+    and the Settler that pays and proves what each curve block owes, on Bitcoin and on Qwencoin.
 
     curve: the curve to mine ("btc" / "qwen"). Left out, it is the one a wallet was given for; with
     both wallets it has to be said."""

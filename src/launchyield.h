@@ -149,6 +149,24 @@ bool CheckQwenWork(const CPureBlockHeader& header);
 
 /** How many Qwencoin headers one launch block may have its nodes check the work of (see HeaderChain::Accept). */
 inline constexpr int QWEN_PASSES_PER_BLOCK = 8;
+/** How many Qwencoin AuxPoW parent work checks one network message may cause (anti-DoS bound). */
+inline constexpr int QWEN_AUXPOW_PASSES_PER_MESSAGE = 8;
+
+/**
+ * The work value of an AuxPoW parent header. Bitcoin parents use their SHA256d block hash;
+ * Qwencoin parents use Qwencoin's work value (QwenWorkValue). Returns false when a Qwencoin
+ * parent is asked for and the work table (or a test stand-in) is not loaded: a node must never
+ * accept a parent's work unverified.
+ */
+bool AuxParentWorkValue(const CPureBlockHeader& header, bool qwencoin, uint256& out);
+/**
+ * Check a Qwencoin AuxPoW parent header against a launch block's nBits, using the loaded work
+ * table. `budget`, when non-null, is decremented for the work pass; when it is already exhausted
+ * the check fails, sets *over_budget (if given) and does no pass. The caller must run the cheap
+ * structural CAuxPow::check first.
+ */
+bool CheckQwenAuxParentWork(const CPureBlockHeader& parent, uint32_t nBits, const uint256& pow_limit,
+                            int* budget = nullptr, bool* over_budget = nullptr);
 
 /**
  * Header tree of another chain (Bitcoin, Qwencoin), rooted at the descriptor's anchor and fed by

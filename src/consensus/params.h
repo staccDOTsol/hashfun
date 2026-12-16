@@ -225,6 +225,9 @@ struct Params {
     int launch_qwen_anchor_height{0};
     uint32_t launch_qwen_anchor_period_time{0};
     bool launch_qwen_regtest{false};
+    //! Merge-mining parent chain (descriptor version 4): false = Bitcoin (SHA256d),
+    //! true = Qwencoin (its work value through the mapped table).
+    bool launch_aux_qwencoin{false};
     /** LWMA averaging window (0 = legacy Bitcoin retargeting). */
     int lwma_window{0};
     /** Max seconds a block timestamp may be ahead of local time (0 = default 2h). */

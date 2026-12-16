@@ -27,8 +27,8 @@ class AuxTree:
 
     getExpectedIndex is ((nonce*a + b + chain_id)*a + b) mod 2^h with a odd, so two chains
     share a slot iff their ids are congruent mod 2^h, whatever the nonce. The nonce is
-    therefore fixed and the tree grows until the ids separate; hashfun chain ids are below
-    2^13, so h <= 13 always works (branch limit is 30)."""
+    therefore fixed and the tree grows until the ids separate; hashfun chain ids are at most
+    0x7FFF (below 2^15), so h <= 15 always works (branch limit is 30)."""
 
     def __init__(self, leaves: Dict[int, bytes], nonce: int = 0, max_height: int = 16):
         if not leaves:
@@ -101,6 +101,22 @@ def parse_auxpow(b: bytes):
     if not r.done():
         raise ValueError("trailing auxpow bytes")
     return cb, cbb, chb, idx, hdr
+
+
+def parent_work_value(parent_header: bytes, aux_parent: str = "bitcoin", qwen_work=None):
+    """The work value a merge-mined child compares with its own target. Bitcoin: the parent's
+    SHA256d hash as a little-endian integer. Qwencoin: qwen_work(parent_header), where qwen_work is
+    callable (hashfun.qwork.Table.work_value) or a Table; None means the table is not available."""
+    if len(parent_header) != 80:
+        raise ValueError("a parent header is 80 bytes")
+    if aux_parent == "bitcoin":
+        return int.from_bytes(sha256d(parent_header), "little")
+    if aux_parent != "qwencoin":
+        raise ValueError(f"unknown aux_parent {aux_parent!r}")
+    if qwen_work is None:
+        return None
+    fn = getattr(qwen_work, "work_value", qwen_work)
+    return fn(parent_header)
 
 
 def check_auxpow(aux_hash: bytes, chain_id: int, auxpow: bytes, strict_chain_id=True) -> Tuple[bool, str]:

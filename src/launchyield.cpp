@@ -8,6 +8,7 @@
 #include <crypto/qwork.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <pow.h>
 #include <script/script.h>
 #include <streams.h>
 #include <tinyformat.h>
@@ -205,6 +206,33 @@ uint256 QwenWorkValue(const CPureBlockHeader& header)
         }
     }
     return value;
+}
+
+bool AuxParentWorkValue(const CPureBlockHeader& header, bool qwencoin, uint256& out)
+{
+    if (!qwencoin) {
+        out = header.GetHash();
+        return true;
+    }
+    if (!QworkLoaded()) return false;
+    out = QwenWorkValue(header);
+    return true;
+}
+
+bool CheckQwenAuxParentWork(const CPureBlockHeader& parent, uint32_t nBits, const uint256& pow_limit,
+                            int* budget, bool* over_budget)
+{
+    if (!QworkLoaded()) return false;
+    const auto target = DeriveTarget(nBits, pow_limit);
+    if (!target) return false;
+    if (budget != nullptr) {
+        if (*budget <= 0) {
+            if (over_budget != nullptr) *over_budget = true;
+            return false;
+        }
+        --*budget;
+    }
+    return UintToArith256(QwenWorkValue(parent)) <= *target;
 }
 
 bool CheckQwenWork(const CPureBlockHeader& header)

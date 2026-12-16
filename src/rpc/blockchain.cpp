@@ -3960,7 +3960,7 @@ static RPCMethod getlaunchinfo()
     next.pushKV("curve", LaunchCurveName(mine_curve));
     next.pushKV("subsidy", next_subsidy);
     next.pushKV("creator_fee", LaunchCreatorFee(next_subsidy, consensus));
-    next.pushKV("auxpow_allowed", graduated);
+    next.pushKV("auxpow_allowed", graduated || LaunchAuxpowBeforeGraduationAllowed(consensus));
     ret.pushKV("next", std::move(next));
 
     UniValue desc;

@@ -165,6 +165,16 @@ CAmount LaunchCurveSupply(const arith_uint256& w, const Consensus::Params& param
     return std::min(s, params.launch_graduation_tokens);
 }
 
+bool LaunchAuxpowBeforeGraduationAllowed(const Consensus::Params& params)
+{
+    return params.launch_enabled && params.launch_aux_qwencoin;
+}
+
+bool LaunchAuxpowRequired(bool is_auxpow, const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    return params.launch_enabled && params.launch_aux_qwencoin && !is_auxpow && LaunchGraduatedAt(pindexPrev, params);
+}
+
 CAmount LaunchTailReward(int nHeight, const Consensus::Params& params)
 {
     if (params.launch_tail_reward <= 0 || params.launch_tail_halving_interval <= 0) return 0;
